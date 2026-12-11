@@ -1,0 +1,34 @@
+{
+  "formatVersion": 1,
+  "title": "Example Chart",
+  "artist": "Euterpe",
+  "bpm": 120,
+  "durationSeconds": 16,
+  "audio": "first-light",
+  "difficulties": [
+    {
+      "id": "easy",
+      "name": "Easy",
+      "notes": [
+        {"beat": 0, "lane": 0},
+        {"beat": 1, "lane": 1},
+        {"beat": 2, "lane": 2},
+        {"beat": 3, "lane": 3},
+        {"beat": 4, "lane": 0},
+        {"beat": 5, "lane": 1},
+        {"beat": 6, "lane": 2},
+        {"beat": 7, "lane": 3},
+        {"beat": 8, "lane": 0},
+        {"beat": 8, "lane": 2},
+        {"beat": 9, "lane": 1},
+        {"beat": 10, "lane": 2},
+        {"beat": 11, "lane": 3},
+        {"beat": 12, "lane": 0},
+        {"beat": 12, "lane": 3},
+        {"beat": 13, "lane": 1},
+        {"beat": 14, "lane": 2},
+        {"beat": 15, "lane": 3}
+      ]
+    }
+  ]
+}
