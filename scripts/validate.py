@@ -2,16 +2,35 @@
 """Validate The Studio's charts and listing.
 
 Self-contained (standard library only), mirroring the game's own
-Rust validator (game/src/chart.rs + src/song.rs) so a chart that
-passes here plays in the game. The Rust validator lives in the
-private game repo, so this repo cannot run it directly; if the two
-ever disagree, the game's validator is the authority.
+validators (game/src/chart.rs and src/song.rs for charts,
+game/theme.js for theme definitions, game/song-meta.js for song
+metadata, game/studio-index.js for the listing summary shape) so
+a chart that passes here plays in the game and the listing entry
+describes the chart file honestly. The game validators live in
+the private game repo, so this repo cannot run them directly; if
+the two ever disagree, the game's validators are the authority.
 
 Checks, per chart file (charts/<slug>/chart.json):
   - formatVersion is 1, title is non-empty, bpm is 30-400,
     durationSeconds is above 0 and at most 600.
   - audio is "first-light" or "sha256:<64 lowercase hex>".
     A First Light chart must be 120 BPM and at most 52 s long.
+  - genre, when present, is a string that trims to 1-40
+    characters. tags, when present, is a list of at most 8
+    strings, each trimming to 1-24 characters; tags normalize
+    to lowercase, trimmed, and deduped.
+  - theme, when present, is an embedded theme definition: an
+    object of at most 8192 bytes serialized, known theme fields
+    only (top level and palette, so no assets or URLs ride
+    along), and a valid definition (format version, id, name,
+    author, layout, palette, background effect, character
+    fields, semantic colors, conditional song rules, and
+    effects level, mirroring game/theme.js). An invalid
+    embedded theme fails here even though play would fall
+    through to the next look: a submission must not claim a
+    look the chart will not wear.
+  - themeRef, when present, is a string that trims to 1-128
+    characters with no control characters.
   - at least one difficulty, each with a slug id, a name, and at
     least one note (at most 2000 per difficulty).
   - each note: beat >= 0, lane 0-3, type "tap" when given, no two
@@ -25,6 +44,18 @@ Checks, per index.json entry:
     formatVersion match the chart file; difficultyCount matches
     the chart's difficulty count; audioSha256 matches the
     fingerprint in audio (or is null for First Light).
+  - genre and tags mirror the chart file: the same normalized
+    values on both sides, or absent on both sides. An entry
+    claiming metadata the chart lacks, or a chart carrying
+    metadata the entry omits, fails.
+  - the theme summary mirrors the chart's song theme. A valid
+    embedded theme requires an embedded summary with matching
+    name, author, and preview palette (background, surface,
+    primary, accent, secondary). A reference alone requires a
+    reference summary with a matching ref. Both present
+    summarizes as embedded. No song theme means no summary.
+    Summary name and author cap at 128 characters; summary
+    palette keys stay inside the preview set with hex colors.
   - every chart file has a listing entry, and every entry has a file.
 
 Usage: python3 scripts/validate.py  (from the repo root)
@@ -33,8 +64,10 @@ Exits 0 when everything passes, 1 with the problems listed.
 
 import hashlib
 import json
+import math
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,6 +78,77 @@ MAX_SONG_DURATION_SECONDS = 600.0
 MAX_NOTES_PER_DIFFICULTY = 2000
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+# Song metadata caps (game/song-meta.js, mirrored in the Rust
+# chart validator): one short genre, a short list of short tags.
+GENRE_MAX_LENGTH = 40
+TAG_MAX_LENGTH = 24
+TAGS_MAX_COUNT = 8
+
+# Song theme bounds (game/theme.js): an embedded theme is a full
+# theme definition of about a kilobyte; the cap bounds what a
+# chart file can carry. A themeRef is a theme id in the gallery
+# id space. The listing summary text caps match the game-side
+# listing reader (game/studio-index.js).
+EMBEDDED_THEME_MAX_BYTES = 8192
+THEME_REF_MAX_LENGTH = 128
+THEME_SUMMARY_TEXT_MAX = 128
+
+# The fields a theme definition may carry. Embedded themes
+# reject anything else, so image assets, URLs, and anything
+# executable have no field to hide in: a theme is data, never
+# code. Palette fields are the ten named colors, all required.
+THEME_FIELDS = {
+    "formatVersion", "id", "name", "author", "layout",
+    "backgroundEffect", "effectsLevel", "typography", "shape",
+    "density", "motion", "semantic", "songRules", "palette",
+}
+PALETTE_FIELDS = [
+    "background", "surface", "surfaceHighlight", "primary",
+    "secondary", "accent", "text", "textDim",
+    "wgpuAccentA", "wgpuAccentB",
+]
+THEME_LAYOUTS = ("cards", "pills", "arcade")
+BACKGROUND_EFFECTS = ("grid", "orbs", "none")
+EFFECTS_LEVELS = ("off", "medium", "max")
+CHARACTER_FIELDS = {
+    "typography": ("technical", "rounded", "calm"),
+    "shape": ("sharp", "soft", "pill"),
+    "density": ("compact", "regular", "airy"),
+    "motion": ("snappy", "soft", "calm"),
+}
+SEMANTIC_FIELDS = ("success", "warning", "error")
+
+# Conditional song rules inside a theme definition: conditions
+# on song metadata and a partial override. Caps and vocabularies
+# mirror game/theme.js.
+SONG_RULES_MAX = 12
+SONG_RULE_NAME_MAX_LENGTH = 40
+SONG_RULE_TAGS_MAX = 8
+SONG_RULE_BPM_MIN = 30
+SONG_RULE_BPM_MAX = 400
+RULE_CONDITION_FIELDS = {"genre", "tags", "bpmMin", "bpmMax", "mode"}
+RULE_OVERRIDE_FIELDS = {
+    "palette", "backgroundEffect", "effectsLevel",
+    "typography", "shape", "density", "motion",
+}
+RULE_MODES = ("standard", "taiko", "taiko-vert", "pulse")
+
+# The listing theme summary: name, author, kind, the reference
+# id for a reference, and a preview palette. The preview subset
+# the share flow writes is five palette colors; the game-side
+# listing reader also tolerates an accent2 key, so the summary
+# palette key set includes it, while an embedded summary must
+# still match the five-color subset exactly.
+THEME_PREVIEW_FIELDS = ["background", "surface", "primary", "accent", "secondary"]
+SUMMARY_PALETTE_FIELDS = set(THEME_PREVIEW_FIELDS) | {"accent2"}
+SUMMARY_FIELDS = {"name", "author", "kind", "ref", "palette"}
+
+# Sentinel for a present field whose shape already failed, so
+# mirror comparisons skip it instead of cascading a second
+# mismatch error on top of the shape error.
+INVALID = object()
 
 errors = []
 
@@ -58,11 +162,533 @@ def sha256_file(path):
 
 
 def load_json(path):
+    def reject_constant(value):
+        # Python's json module accepts NaN and Infinity, which
+        # are not JSON and the game's parser refuses them.
+        raise ValueError(f"{value} is not valid JSON")
+
     try:
-        return json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as e:
+        return json.loads(path.read_text(), parse_constant=reject_constant)
+    except (OSError, ValueError) as e:
         fail(f"{path}: could not be read as JSON: {e}")
         return None
+
+
+def short_repr(value):
+    text = repr(value)
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def is_number(value):
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def quoted_list(values):
+    return ", ".join(f'"{value}"' for value in values)
+
+
+# --- Song metadata: genre and tags ---
+# Normalization mirrors game/song-meta.js: genre trims and keeps
+# the author's casing, tags trim, lowercase, and dedupe. The
+# shape check is stricter than the game's defensive read: a
+# present field must be usable as written, because the share
+# flow writes usable fields or leaves them out, and a blank or
+# over-cap value in a submission is a mistake to name plainly
+# rather than metadata to drop quietly.
+
+def normalized_genre(container):
+    """The container's genre, None when absent, INVALID when
+    present but unusable."""
+    if "genre" not in container:
+        return None
+    value = container["genre"]
+    if not isinstance(value, str):
+        return INVALID
+    genre = value.strip()
+    if not genre or len(genre) > GENRE_MAX_LENGTH:
+        return INVALID
+    return genre
+
+
+def normalized_tags(container):
+    """The container's tags as a normalized list, empty when
+    absent, INVALID when present but unusable."""
+    if "tags" not in container:
+        return []
+    value = container["tags"]
+    if not isinstance(value, list) or len(value) > TAGS_MAX_COUNT:
+        return INVALID
+    tags = []
+    for raw in value:
+        if not isinstance(raw, str):
+            return INVALID
+        tag = raw.strip().lower()
+        if not tag or len(tag) > TAG_MAX_LENGTH:
+            return INVALID
+        if tag not in tags:
+            tags.append(tag)
+    return tags
+
+
+def check_metadata_fields(container, where):
+    """Report genre/tags shape problems. `where` names the
+    chart file or the listing entry carrying the fields."""
+    if "genre" in container:
+        value = container["genre"]
+        if not isinstance(value, str):
+            fail(f"{where}: genre is {short_repr(value)}, but it must be a string of at most {GENRE_MAX_LENGTH} characters.")
+        elif not value.strip():
+            fail(f"{where}: genre is blank; a genre names the song's genre, or the field stays out.")
+        elif len(value.strip()) > GENRE_MAX_LENGTH:
+            fail(f"{where}: genre is {len(value.strip())} characters, over the cap of {GENRE_MAX_LENGTH}.")
+    if "tags" in container:
+        value = container["tags"]
+        if not isinstance(value, list):
+            fail(f"{where}: tags is {short_repr(value)}, but it must be a list of at most {TAGS_MAX_COUNT} tags.")
+        elif len(value) > TAGS_MAX_COUNT:
+            fail(f"{where}: tags has {len(value)} entries, over the cap of {TAGS_MAX_COUNT}.")
+        else:
+            for i, raw in enumerate(value):
+                if not isinstance(raw, str):
+                    fail(f"{where}: tags[{i}] is {short_repr(raw)}, but each tag must be a string of at most {TAG_MAX_LENGTH} characters.")
+                elif not raw.strip():
+                    fail(f"{where}: tags[{i}] is blank; a tag is one short label, or the entry stays out of the list.")
+                elif len(raw.strip().lower()) > TAG_MAX_LENGTH:
+                    fail(f"{where}: the tag {short_repr(raw.strip().lower())} is over {TAG_MAX_LENGTH} characters.")
+
+
+# --- Song theme: embedded definition and reference ---
+
+def normalized_theme_ref(container):
+    """The container's themeRef, None when absent, INVALID when
+    present but unusable. Mirrors normalizeThemeRef in
+    game/theme.js, with control characters read as the Unicode
+    control category, the same set the Rust chart parser drops
+    a reference for."""
+    if "themeRef" not in container:
+        return None
+    value = container["themeRef"]
+    if not isinstance(value, str):
+        return INVALID
+    ref = value.strip()
+    if (
+        not ref
+        or len(ref) > THEME_REF_MAX_LENGTH
+        or any(unicodedata.category(ch) == "Cc" for ch in ref)
+    ):
+        return INVALID
+    return ref
+
+
+def check_theme_ref(container, where):
+    if "themeRef" not in container:
+        return
+    value = container["themeRef"]
+    if not isinstance(value, str):
+        fail(f"{where}: themeRef is {short_repr(value)}, but it must be a theme id string of at most {THEME_REF_MAX_LENGTH} characters.")
+    elif not value.strip():
+        fail(f"{where}: themeRef is blank; a reference names a theme id, or the field stays out.")
+    elif len(value.strip()) > THEME_REF_MAX_LENGTH:
+        fail(f"{where}: themeRef is {len(value.strip())} characters, over the cap of {THEME_REF_MAX_LENGTH}.")
+    elif any(unicodedata.category(ch) == "Cc" for ch in value.strip()):
+        fail(f"{where}: themeRef carries control characters, but a theme id is plain text.")
+
+
+def song_rule_errors(rule, index):
+    """Problems with one conditional song rule, mirroring
+    validateSongRule in game/theme.js. A rule with no
+    conditions matches every song; an override that sets
+    nothing is refused, since it can only be a mistake."""
+    at = f"embedded theme songRules[{index}]"
+    problems = []
+    if not isinstance(rule, dict):
+        return [f"{at} is invalid: expected an object with when and apply."]
+    for field in rule:
+        if field not in ("name", "when", "apply"):
+            problems.append(f"{at} is invalid: {field} is not a known rule field.")
+    if "name" in rule:
+        name = rule["name"]
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or len(name.strip()) > SONG_RULE_NAME_MAX_LENGTH
+        ):
+            problems.append(
+                f"{at} is invalid: name must be a short string of at most "
+                f"{SONG_RULE_NAME_MAX_LENGTH} characters."
+            )
+    when = rule.get("when", {})
+    if not isinstance(when, dict):
+        problems.append(f"{at} is invalid: when must be an object of conditions.")
+        when = {}
+    for field in when:
+        if field not in RULE_CONDITION_FIELDS:
+            problems.append(f"{at} is invalid: when.{field} is not a known condition.")
+    if "genre" in when and normalized_genre(when) in (None, INVALID):
+        problems.append(f"{at} is invalid: when.genre must be a short genre string.")
+    if "tags" in when:
+        tags = normalized_tags(when)
+        if (
+            not isinstance(when["tags"], list)
+            or len(when["tags"]) > SONG_RULE_TAGS_MAX
+            or tags is INVALID
+            or len(tags) != len(when["tags"])
+        ):
+            problems.append(
+                f"{at} is invalid: when.tags must be a list of at most "
+                f"{SONG_RULE_TAGS_MAX} short tags."
+            )
+    for field in ("bpmMin", "bpmMax"):
+        if field in when:
+            value = when[field]
+            if not is_number(value) or value < SONG_RULE_BPM_MIN or value > SONG_RULE_BPM_MAX:
+                problems.append(
+                    f"{at} is invalid: when.{field} must be a BPM between "
+                    f"{SONG_RULE_BPM_MIN} and {SONG_RULE_BPM_MAX}."
+                )
+    if (
+        is_number(when.get("bpmMin"))
+        and is_number(when.get("bpmMax"))
+        and when["bpmMin"] > when["bpmMax"]
+    ):
+        problems.append(f"{at} is invalid: when.bpmMin is above when.bpmMax.")
+    if "mode" in when and when["mode"] not in RULE_MODES:
+        problems.append(
+            f"{at} is invalid: when.mode must be {quoted_list(RULE_MODES)}, "
+            f"got {short_repr(when['mode'])}."
+        )
+    apply = rule.get("apply")
+    if not isinstance(apply, dict) or not apply:
+        problems.append(f"{at} is invalid: apply must set at least one override.")
+        return problems
+    for field in apply:
+        if field not in RULE_OVERRIDE_FIELDS:
+            problems.append(f"{at} is invalid: apply.{field} is not a known override.")
+    if "palette" in apply:
+        palette = apply["palette"]
+        if not isinstance(palette, dict) or not palette:
+            problems.append(f"{at} is invalid: apply.palette must set at least one color.")
+        else:
+            for field, value in palette.items():
+                if field not in PALETTE_FIELDS:
+                    problems.append(
+                        f"{at} is invalid: apply.palette.{field} is not a known palette color."
+                    )
+                elif not isinstance(value, str) or not HEX_COLOR_RE.match(value):
+                    problems.append(
+                        f"{at} is invalid: apply.palette.{field} must be a hex color "
+                        f'like "#4dd0ff", got {short_repr(value)}.'
+                    )
+    if "backgroundEffect" in apply and apply["backgroundEffect"] not in BACKGROUND_EFFECTS:
+        problems.append(
+            f"{at} is invalid: apply.backgroundEffect must be "
+            f"{quoted_list(BACKGROUND_EFFECTS)}, got {short_repr(apply['backgroundEffect'])}."
+        )
+    if "effectsLevel" in apply and apply["effectsLevel"] not in EFFECTS_LEVELS:
+        problems.append(
+            f"{at} is invalid: apply.effectsLevel must be "
+            f"{quoted_list(EFFECTS_LEVELS)}, got {short_repr(apply['effectsLevel'])}."
+        )
+    for field, allowed in CHARACTER_FIELDS.items():
+        if field in apply and apply[field] not in allowed:
+            problems.append(
+                f"{at} is invalid: apply.{field} must be {quoted_list(allowed)}, "
+                f"got {short_repr(apply[field])}."
+            )
+    return problems
+
+
+def embedded_theme_errors(theme):
+    """Problems with an embedded theme definition, mirroring
+    validateEmbeddedTheme in game/theme.js: the serialized cap,
+    known fields only at the top level and in the palette, then
+    the theme definition itself. An empty list means valid."""
+    if not isinstance(theme, dict):
+        return [
+            f"theme is {short_repr(theme)}, but an embedded theme "
+            "must be a theme definition object."
+        ]
+    problems = []
+    try:
+        size = len(
+            json.dumps(theme, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+    except (TypeError, ValueError, UnicodeEncodeError):
+        problems.append("embedded theme is invalid: it cannot be serialized as JSON text.")
+    else:
+        if size > EMBEDDED_THEME_MAX_BYTES:
+            problems.append(
+                f"embedded theme is invalid: it serializes to {size} bytes, "
+                f"over the cap of {EMBEDDED_THEME_MAX_BYTES} bytes."
+            )
+    for field in theme:
+        if field not in THEME_FIELDS:
+            problems.append(
+                f"embedded theme is invalid: {field} is not a known theme field."
+            )
+    palette = theme.get("palette")
+    if isinstance(palette, dict):
+        for field in palette:
+            if field not in PALETTE_FIELDS:
+                problems.append(
+                    f"embedded theme is invalid: palette.{field} is not a known palette color."
+                )
+    if theme.get("formatVersion") != 1 or isinstance(theme.get("formatVersion"), bool):
+        problems.append(
+            "embedded theme is invalid: formatVersion must be 1, "
+            f"got {short_repr(theme.get('formatVersion'))}."
+        )
+    for field in ("id", "name", "author"):
+        if not isinstance(theme.get(field), str) or not theme.get(field):
+            problems.append(
+                f"embedded theme is invalid: {field} must be a non-empty string."
+            )
+    if theme.get("layout") not in THEME_LAYOUTS:
+        problems.append(
+            f"embedded theme is invalid: layout must be {quoted_list(THEME_LAYOUTS)}, "
+            f"got {short_repr(theme.get('layout'))}."
+        )
+    if "backgroundEffect" in theme and theme["backgroundEffect"] not in BACKGROUND_EFFECTS:
+        problems.append(
+            "embedded theme is invalid: backgroundEffect must be "
+            f"{quoted_list(BACKGROUND_EFFECTS)}, got {short_repr(theme['backgroundEffect'])}."
+        )
+    if "effectsLevel" in theme and theme["effectsLevel"] not in EFFECTS_LEVELS:
+        problems.append(
+            "embedded theme is invalid: effectsLevel must be "
+            f"{quoted_list(EFFECTS_LEVELS)}, got {short_repr(theme['effectsLevel'])}."
+        )
+    for field, allowed in CHARACTER_FIELDS.items():
+        if field in theme and theme[field] not in allowed:
+            problems.append(
+                f"embedded theme is invalid: {field} must be {quoted_list(allowed)}, "
+                f"got {short_repr(theme[field])}."
+            )
+    if "semantic" in theme:
+        semantic = theme["semantic"]
+        if not isinstance(semantic, dict):
+            problems.append(
+                "embedded theme is invalid: semantic must be an object with "
+                "success, warning, and error colors."
+            )
+        else:
+            for field, value in semantic.items():
+                if field not in SEMANTIC_FIELDS:
+                    problems.append(
+                        f"embedded theme is invalid: semantic.{field} is not a known semantic color."
+                    )
+                elif not isinstance(value, str) or not HEX_COLOR_RE.match(value):
+                    problems.append(
+                        f"embedded theme is invalid: semantic.{field} must be a hex color "
+                        f'like "#3ddc84", got {short_repr(value)}.'
+                    )
+    if "songRules" in theme:
+        rules = theme["songRules"]
+        if not isinstance(rules, list):
+            problems.append("embedded theme is invalid: songRules must be a list of rules.")
+        elif len(rules) > SONG_RULES_MAX:
+            problems.append(
+                f"embedded theme is invalid: songRules has {len(rules)} rules, "
+                f"over the cap of {SONG_RULES_MAX}."
+            )
+        else:
+            for index, rule in enumerate(rules):
+                problems.extend(song_rule_errors(rule, index))
+    if not isinstance(palette, dict):
+        problems.append(
+            "embedded theme is invalid: palette must be an object with all ten colors."
+        )
+    else:
+        for field in PALETTE_FIELDS:
+            value = palette.get(field)
+            if not isinstance(value, str) or not HEX_COLOR_RE.match(value):
+                problems.append(
+                    f"embedded theme is invalid: palette.{field} must be a hex color "
+                    f'like "#4dd0ff", got {short_repr(value)}.'
+                )
+    return problems
+
+
+# --- Listing mirrors: genre, tags, and the theme summary ---
+
+def display_value(value):
+    return "absent" if value is None else short_repr(value)
+
+
+def check_theme_summary(entry, chart, where):
+    """The entry's theme summary must mirror the chart's song
+    theme, the way the share flow writes it from the chart
+    (themeSummaryForChart in game/theme.js). Embedded wins when
+    both mechanisms are present. When the chart's own theme
+    fields already failed their shape checks, the summary check
+    stands down so one mistake earns one plain reason."""
+    if "theme" in chart:
+        if embedded_theme_errors(chart["theme"]):
+            return
+        expected = "embedded"
+    elif "themeRef" in chart:
+        if normalized_theme_ref(chart) is INVALID:
+            return
+        expected = "reference"
+    else:
+        expected = None
+    if expected is None:
+        if "theme" in entry:
+            fail(
+                f"{where} carries a theme summary, but the chart file carries "
+                "no song theme; the summary stays out when the chart has none."
+            )
+        return
+    if "theme" not in entry or entry["theme"] is None:
+        fail(
+            f"{where} has no theme summary, but the chart file carries an "
+            f"{expected} song theme; the listing entry mirrors it as a summary."
+        )
+        return
+    summary = entry["theme"]
+    if not isinstance(summary, dict):
+        fail(
+            f"{where} says theme is {short_repr(summary)}, but a theme summary "
+            "is an object with name, author, kind, and a preview palette."
+        )
+        return
+    problems = []
+    for field in summary:
+        if field not in SUMMARY_FIELDS:
+            problems.append(f"theme summary field {field} is not a known summary field.")
+    if summary.get("kind") != expected:
+        problems.append(
+            f"theme summary kind is {short_repr(summary.get('kind'))}, but the chart "
+            f"file carries an {expected} song theme, so the summary kind is "
+            f'"{expected}".'
+        )
+        for problem in problems:
+            fail(f"{where}: {problem}")
+        return
+    name = summary.get("name")
+    name_ok = (
+        isinstance(name, str)
+        and bool(name.strip())
+        and len(name.strip()) <= THEME_SUMMARY_TEXT_MAX
+    )
+    if not name_ok:
+        problems.append(
+            "theme summary name must be a non-empty string of at most "
+            f"{THEME_SUMMARY_TEXT_MAX} characters."
+        )
+    author = summary.get("author")
+    author_ok = True
+    if expected == "embedded" and "author" not in summary:
+        author_ok = False
+        problems.append("theme summary has no author, but an embedded summary names the theme author.")
+    elif "author" in summary and (
+        not isinstance(author, str) or len(author.strip()) > THEME_SUMMARY_TEXT_MAX
+    ):
+        author_ok = False
+        problems.append(
+            "theme summary author must be a string of at most "
+            f"{THEME_SUMMARY_TEXT_MAX} characters."
+        )
+    palette = summary.get("palette")
+    palette_ok = True
+    if "palette" in summary:
+        if not isinstance(palette, dict):
+            palette_ok = False
+            problems.append("theme summary palette must be an object of preview colors.")
+        else:
+            for field, value in palette.items():
+                if field not in SUMMARY_PALETTE_FIELDS:
+                    palette_ok = False
+                    problems.append(
+                        f"theme summary palette.{field} is not a preview palette color."
+                    )
+                elif not isinstance(value, str) or not HEX_COLOR_RE.match(value):
+                    palette_ok = False
+                    problems.append(
+                        f"theme summary palette.{field} must be a hex color "
+                        f'like "#4dd0ff", got {short_repr(value)}.'
+                    )
+            if palette_ok and len(palette) < 2:
+                palette_ok = False
+                problems.append(
+                    "theme summary palette carries fewer than two preview colors; "
+                    "a summary strip needs at least two, or the palette stays out."
+                )
+    if expected == "embedded":
+        theme = chart["theme"]
+        if "ref" in summary:
+            problems.append(
+                "theme summary carries a ref, but an embedded summary names the "
+                "embedded theme, not a reference."
+            )
+        if name_ok and name.strip() != theme["name"].strip():
+            problems.append(
+                f"theme summary name is {short_repr(name.strip())}, but the embedded "
+                f"theme in the chart file is named {short_repr(theme['name'].strip())}."
+            )
+        if author_ok and "author" in summary and author.strip() != theme["author"].strip():
+            problems.append(
+                f"theme summary author is {short_repr(author.strip())}, but the embedded "
+                f"theme in the chart file names author {short_repr(theme['author'].strip())}."
+            )
+        expected_palette = {
+            field: theme["palette"][field].lower() for field in THEME_PREVIEW_FIELDS
+        }
+        if "palette" not in summary:
+            problems.append(
+                "theme summary has no palette, but an embedded summary carries the "
+                "preview palette subset (background, surface, primary, accent, secondary)."
+            )
+        elif palette_ok:
+            actual_palette = {
+                field: value.lower() for field, value in palette.items()
+            }
+            if actual_palette != expected_palette:
+                problems.append(
+                    f"theme summary palette is {short_repr(actual_palette)}, but the "
+                    f"embedded theme preview palette is {short_repr(expected_palette)}."
+                )
+    else:
+        ref = summary.get("ref")
+        chart_ref = normalized_theme_ref(chart)
+        if not isinstance(ref, str) or ref.strip() != chart_ref:
+            problems.append(
+                f"theme summary ref is {short_repr(ref)}, but the chart file "
+                f"references theme {short_repr(chart_ref)}."
+            )
+    for problem in problems:
+        fail(f"{where}: {problem}")
+
+
+def check_entry_mirrors(entry, chart, eid):
+    """Genre, tags, and the theme summary in the listing entry
+    mirror the chart file, compared in normalized form the same
+    way the game normalizes them, so the listing can search,
+    filter, and badge without downloading every chart and never
+    claims metadata or a look the chart does not carry."""
+    where = f"index.json: entry {eid!r}"
+    check_metadata_fields(entry, where)
+    chart_genre = normalized_genre(chart)
+    entry_genre = normalized_genre(entry)
+    if chart_genre is not INVALID and entry_genre is not INVALID and chart_genre != entry_genre:
+        fail(
+            f"{where} says genre is {display_value(entry_genre)}, but the chart "
+            f"file says {display_value(chart_genre)}; the listing genre mirrors "
+            "the chart genre, or both leave it out."
+        )
+    chart_tags = normalized_tags(chart)
+    entry_tags = normalized_tags(entry)
+    if chart_tags is not INVALID and entry_tags is not INVALID and chart_tags != entry_tags:
+        fail(
+            f"{where} says tags are {short_repr(entry_tags)}, but the chart file "
+            f"says {short_repr(chart_tags)}; the listing tags mirror the chart "
+            "tags, or both leave them out."
+        )
+    check_theme_summary(entry, chart, where)
 
 
 def check_chart(path, offset=0.0):
@@ -97,6 +723,16 @@ def check_chart(path, offset=0.0):
             fail(f"{path}: audio {audio!r} is not a valid fingerprint: it must be \"sha256:\" plus 64 lowercase hex characters.")
     else:
         fail(f"{path}: audio is {audio!r}, but a shared chart must name its song by fingerprint (\"sha256:<hex>\") or \"first-light\".")
+    # Song metadata and the song theme: optional fields with
+    # absent defaults, checked for shape here and mirrored
+    # against the listing entry in check_entry_mirrors. An
+    # invalid embedded theme fails a submission even though
+    # play would fall through to the next look.
+    check_metadata_fields(data, str(path))
+    if "theme" in data:
+        for problem in embedded_theme_errors(data["theme"]):
+            fail(f"{path}: {problem}")
+    check_theme_ref(data, str(path))
     difficulties = data.get("difficulties")
     if not isinstance(difficulties, list) or not difficulties:
         fail(f"{path}: the chart has no difficulties.")
@@ -143,6 +779,13 @@ def check_chart(path, offset=0.0):
 
 
 def main():
+    # Problem messages quote submitted values; a value with
+    # characters the terminal encoding cannot carry must not
+    # crash the report itself.
+    try:
+        sys.stdout.reconfigure(errors="backslashreplace")
+    except (AttributeError, ValueError):
+        pass
     index_path = ROOT / "index.json"
     index = load_json(index_path)
     chart_files = sorted((ROOT / "charts").glob("*/chart.json")) if (ROOT / "charts").is_dir() else []
@@ -205,6 +848,9 @@ def main():
                 elif isinstance(audio, str) and audio.startswith("sha256:"):
                     if entry.get("audioSha256") != audio[len("sha256:"):]:
                         fail(f"index.json: entry {eid!r} says audioSha256 is {entry.get('audioSha256')!r}, but its audio field names {audio!r}.")
+                # Genre, tags, and the theme summary mirror the
+                # chart file in normalized form.
+                check_entry_mirrors(entry, chart, eid)
                 if not isinstance(entry.get("title"), str) or not entry.get("title", "").strip():
                     fail(f"index.json: entry {eid!r} has no title.")
     # Every chart file is validated once: listed ones above (with
