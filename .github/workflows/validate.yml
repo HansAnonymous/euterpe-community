@@ -1,19 +1,21 @@
-# Validates every chart and the listing on pull requests that touch
+# Validates every chart, theme, and the listing on pull requests that touch
 # them, and on pushes to main. The validator is a self-contained
 # Python mirror of the game's Rust validator (see scripts/validate.py
 # for why it is not the Rust one directly).
-name: Validate charts
+name: Validate charts and themes
 
 on:
   pull_request:
     paths:
       - 'charts/**'
+      - 'themes/**'
       - 'index.json'
       - 'scripts/validate.py'
   push:
     branches: [main]
     paths:
       - 'charts/**'
+      - 'themes/**'
       - 'index.json'
       - 'scripts/validate.py'
 
@@ -22,5 +24,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Validate charts and index
+      - name: Validate charts, themes, and index
         run: python3 scripts/validate.py
