@@ -31,17 +31,25 @@ Checks, per chart file (charts/<slug>/chart.json):
     look the chart will not wear.
   - themeRef, when present, is a string that trims to 1-128
     characters with no control characters.
-  - mode, when present, is "standard" (a format v2 field; other
-    modes refuse until their slices land).
+  - mode, when present, is "standard", "taiko", or
+    "taiko-vert" (a format v2 field; Pulse refuses plainly
+    until its slice lands).
   - at least one difficulty, each with a slug id, a name, lanes
-    3-8 in v2 (default 4; v1 is always 4), and at least one note
-    (at most 500 per lane: 2000 at 4 lanes, 4000 at 8).
-  - each note: beat >= 0, lane inside the difficulty lane count,
-    type "tap" or, in v2, "hold" with durationBeats above 0 and
-    its tail inside the song. A tap carries no durationBeats.
-    No two notes at the same beat and lane, no note head inside
-    a hold body in the same lane (a head exactly at the tail is
-    allowed), and its time (2 s lead-in + start offset + beat *
+    3-8 in v2 standard (default 4; v1 is always 4; Taiko
+    carries no lanes field, one drum track), and at least one
+    note (standard at most 500 per lane: 2000 at 4 lanes, 4000
+    at 8; Taiko at most 2000).
+  - each standard note: beat >= 0, lane inside the difficulty
+    lane count, type "tap" or, in v2, "hold" with
+    durationBeats above 0 and its tail inside the song. A tap
+    carries no durationBeats. No two notes at the same beat
+    and lane, no note head inside a hold body in the same
+    lane (a head exactly at the tail is allowed).
+  - each Taiko note: beat >= 0 and kind "don" or "ka", with no
+    lane, no hold, and no durationBeats. No two notes share a
+    beat, whatever their kinds: one track, no chords. A kind
+    in a standard chart refuses the other way.
+  - every note time (2 s lead-in + start offset + beat *
     60/bpm) is inside the song. Unknown fields are tolerated,
     except v2 fields in a v1 file, which refuse plainly.
 
@@ -64,7 +72,10 @@ Checks, per index.json entry:
   - mode, lanes (per difficulty), and holdCount mirror the
     chart file. A v2 entry carries all three exactly; a v1
     entry leaves them out or carries standard, 4 lanes per
-    difficulty, and 0 holds.
+    difficulty, and 0 holds. A Taiko entry mirrors lanes as
+    one track per difficulty, holdCount 0, and donCount and
+    kaCount totals exactly; a standard entry carrying don or
+    ka counts refuses.
   - genre and tags mirror the chart file: the same normalized
     values on both sides, or absent on both sides. An entry
     claiming metadata the chart lacks, or a chart carrying
@@ -754,8 +765,9 @@ def check_entry_mirrors(entry, chart, eid):
     check_theme_summary(entry, chart, where)
     difficulties = chart.get("difficulties") or []
     chart_mode = chart.get("mode") or "standard"
+    taiko = chart_mode in ("taiko", "taiko-vert")
     chart_lanes = [
-        d.get("lanes", DEFAULT_LANES) if isinstance(d, dict) else DEFAULT_LANES
+        1 if taiko else (d.get("lanes", DEFAULT_LANES) if isinstance(d, dict) else DEFAULT_LANES)
         for d in difficulties
     ]
     chart_holds = sum(
@@ -764,6 +776,18 @@ def check_entry_mirrors(entry, chart, eid):
         for n in (d.get("notes") or [])
         if isinstance(n, dict) and n.get("type") == "hold"
     )
+    chart_don = sum(
+        1
+        for d in difficulties if isinstance(d, dict)
+        for n in (d.get("notes") or [])
+        if isinstance(n, dict) and n.get("kind") == "don"
+    )
+    chart_ka = sum(
+        1
+        for d in difficulties if isinstance(d, dict)
+        for n in (d.get("notes") or [])
+        if isinstance(n, dict) and n.get("kind") == "ka"
+    )
     if chart.get("formatVersion") == 2:
         if entry.get("mode") != chart_mode:
             fail(f"{where} says mode is {short_repr(entry.get('mode'))}, but the chart file says {short_repr(chart_mode)}; the listing mode mirrors the chart mode.")
@@ -771,6 +795,13 @@ def check_entry_mirrors(entry, chart, eid):
             fail(f"{where} says lanes are {short_repr(entry.get('lanes'))}, but the chart file says {short_repr(chart_lanes)}; the listing lanes mirror the chart lane counts.")
         if entry.get("holdCount") != chart_holds:
             fail(f"{where} says holdCount is {short_repr(entry.get('holdCount'))}, but the chart file has {chart_holds} hold(s); the listing holdCount mirrors the chart holds.")
+        if taiko:
+            if entry.get("donCount") != chart_don:
+                fail(f"{where} says donCount is {short_repr(entry.get('donCount'))}, but the chart file has {chart_don} don note(s); the listing donCount mirrors the chart don notes.")
+            if entry.get("kaCount") != chart_ka:
+                fail(f"{where} says kaCount is {short_repr(entry.get('kaCount'))}, but the chart file has {chart_ka} ka note(s); the listing kaCount mirrors the chart ka notes.")
+        elif "donCount" in entry or "kaCount" in entry:
+            fail(f"{where} carries donCount or kaCount, but a standard chart has no don or ka notes; those mirrors ride Taiko entries only.")
     else:
         if "mode" in entry and entry.get("mode") != "standard":
             fail(f"{where} says mode is {short_repr(entry.get('mode'))}, but a v1 chart is standard mode.")
@@ -778,6 +809,8 @@ def check_entry_mirrors(entry, chart, eid):
             fail(f"{where} says lanes are {short_repr(entry.get('lanes'))}, but a v1 chart has 4 lanes per difficulty.")
         if "holdCount" in entry and entry.get("holdCount") != 0:
             fail(f"{where} says holdCount is {short_repr(entry.get('holdCount'))}, but a v1 chart has no holds.")
+        if "donCount" in entry or "kaCount" in entry:
+            fail(f"{where} carries donCount or kaCount, but a v1 chart is standard mode with no don or ka notes.")
 
 
 def check_chart(path, offset=0.0):
@@ -795,11 +828,13 @@ def check_chart(path, offset=0.0):
     if version not in (1, 2) or isinstance(version, bool):
         fail(f"{path}: formatVersion is {version!r}, but this repo reads versions 1 and 2.")
         version = 1
-    mode = data.get("mode", "standard")
-    if mode != "standard":
-        fail(f"{path}: mode is {mode!r}, but this game only plays standard mode charts so far.")
     if version == 1 and "mode" in data:
         fail(f"{path}: mode is a format v2 field: set formatVersion to 2, or leave mode out.")
+    mode = data.get("mode", "standard")
+    if mode not in ("standard", "taiko", "taiko-vert"):
+        fail(f"{path}: mode is {mode!r}, but this game plays \"standard\", \"taiko\", and \"taiko-vert\" charts. Pulse mode is not available yet.")
+        mode = "standard"
+    taiko = mode in ("taiko", "taiko-vert")
     bpm = data.get("bpm")
     if not isinstance(bpm, (int, float)) or isinstance(bpm, bool) or bpm < MIN_BPM or bpm > MAX_BPM:
         fail(f"{path}: bpm is {bpm!r}, but BPM must be between {MIN_BPM} and {MAX_BPM}.")
@@ -846,16 +881,20 @@ def check_chart(path, offset=0.0):
         if version == 1 and "lanes" in d and lanes != DEFAULT_LANES:
             fail(f"{path}: difficulty {did!r} sets lanes to {lanes!r}, but lane counts are a format v2 field: set formatVersion to 2, or leave lanes out for the v1 4 lanes.")
             lanes = DEFAULT_LANES
-        if not isinstance(lanes, int) or isinstance(lanes, bool) or lanes < MIN_LANES or lanes > MAX_LANES:
+        if taiko:
+            if lanes != DEFAULT_LANES:
+                fail(f"{path}: difficulty {did!r} sets lanes to {lanes!r}, but lanes is a standard-mode field. A {mode} chart has one drum track: leave lanes out.")
+            lanes = DEFAULT_LANES
+        elif not isinstance(lanes, int) or isinstance(lanes, bool) or lanes < MIN_LANES or lanes > MAX_LANES:
             fail(f"{path}: difficulty {did!r} has lanes {lanes!r}, but standard charts run {MIN_LANES} to {MAX_LANES} lanes.")
             lanes = DEFAULT_LANES
         notes = d.get("notes")
         if not isinstance(notes, list) or not notes:
             fail(f"{path}: difficulty {did!r} has no notes.")
             continue
-        cap = MAX_NOTES_PER_DIFFICULTY if version == 1 else 500 * lanes
+        cap = MAX_NOTES_PER_DIFFICULTY if version == 1 or taiko else 500 * lanes
         if len(notes) > cap:
-            fail(f"{path}: difficulty {did!r} has {len(notes)} notes, over the {cap} limit for {lanes} lanes.")
+            fail(f"{path}: difficulty {did!r} has {len(notes)} notes, over the sanity cap of {cap}.")
         seen = set()
         placed = []
         for i, note in enumerate(notes):
@@ -866,6 +905,33 @@ def check_chart(path, offset=0.0):
             lane = note.get("lane")
             if not isinstance(beat, (int, float)) or isinstance(beat, bool) or beat < 0:
                 fail(f"{path}: difficulty {did!r} note {i} has beat {beat!r}, but beats are 0 or above.")
+                continue
+            if taiko:
+                if "lane" in note:
+                    fail(f"{path}: difficulty {did!r} note {i} has a lane, but lane is a standard-mode field. A {mode} note carries kind \"don\" or \"ka\" instead.")
+                kind = note.get("kind")
+                if kind not in ("don", "ka"):
+                    if "kind" in note:
+                        fail(f"{path}: difficulty {did!r} note {i} has kind {kind!r}; Taiko notes are \"don\" or \"ka\".")
+                    else:
+                        fail(f"{path}: difficulty {did!r} note {i} has no kind; a {mode} note carries kind \"don\" or \"ka\".")
+                ntype = note.get("type", "tap")
+                if ntype == "hold" or "durationBeats" in note:
+                    fail(f"{path}: difficulty {did!r} note {i} is a hold, but holds are a standard-mode note. A {mode} note is a single don or ka hit.")
+                elif ntype != "tap":
+                    fail(f"{path}: difficulty {did!r} note {i} has type {ntype!r}; a {mode} note carries kind \"don\" or \"ka\" and no type.")
+                if beat in seen:
+                    fail(f"{path}: difficulty {did!r} has two notes at beat {beat}. A {mode} chart has one drum track, so notes cannot share a beat.")
+                seen.add(beat)
+                if bpm is not None and duration is not None:
+                    when = LEAD_IN_SECONDS + offset + beat * 60.0 / bpm
+                    if when >= duration:
+                        fail(f"{path}: difficulty {did!r} note {i} at beat {beat} lands at {when:.2f} s, past the end of the {duration} s song.")
+                continue
+            if "kind" in note:
+                fail(f"{path}: difficulty {did!r} note {i} has a kind, but kind is a Taiko field. A standard note carries a lane instead.")
+            if "lane" not in note:
+                fail(f"{path}: difficulty {did!r} note {i} has no lane; a standard note carries lane 0 to {lanes - 1}.")
                 continue
             if not isinstance(lane, int) or isinstance(lane, bool) or lane < 0 or lane >= lanes:
                 fail(f"{path}: difficulty {did!r} note {i} has lane {lane!r}, but this difficulty has {lanes} lanes, so lanes run 0 to {lanes - 1}.")
