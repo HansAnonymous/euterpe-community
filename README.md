@@ -107,6 +107,15 @@ BPM, duration, audio, difficulties):
 - `themeRef`: optional. A theme id string trimming to 1-128
   characters, no control characters, resolved against built-in
   and local themes in the same id space.
+- `generated`: optional, format v2. The procedural seed record
+  of a generated chart: `generator` `"euterpe-procedural-v1"`,
+  `seed` (3-32 lowercase letters, digits, and hyphens), `mode`
+  matching the chart, `lanes` matching a standard chart and
+  absent for Taiko, `density` 5-100, `holdChance` 0-80 (0 for
+  Taiko), and `durationBeats`, the generated span holding every
+  note of the single difficulty. The same seed and parameters
+  regenerate the identical chart in the game. No listing entry
+  field mirrors it; the record travels in the chart file.
 
 Listing entry fields mirror the chart:
 
