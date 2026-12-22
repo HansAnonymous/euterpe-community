@@ -1,13 +1,14 @@
 # The Studio
 
 The shared community place for [Euterpe](https://euterpe-kappa.vercel.app/),
-a web rhythm game. This repo holds chart files plus one `index.json`
-listing. The game fetches the listing and plays charts straight from
-here. No server, no accounts, no cost.
+a web rhythm game. This repo holds chart files, theme files, and one
+`index.json` listing. The game fetches the listing, plays charts
+straight from here, and installs themes into the inventory. No
+server, no accounts, no cost.
 
 ## The rules
 
-- **Charts only. No audio is hosted here.** A chart for an uploaded
+- **Charts and themes only. No audio is hosted here.** A chart for an uploaded
   song names that song by its SHA-256 fingerprint
   (`"sha256:<64 lowercase hex>"` in the chart's `audio` field), and
   the player must have that audio file in a local song library.
@@ -24,6 +25,12 @@ here. No server, no accounts, no cost.
   lowercase with spaces as hyphens. The chart file is a v1 chart
   file; the format is documented in the game repo, and the editor
   in the game writes it.
+- **One theme per folder.** Each theme lives at
+  `themes/<slug>/theme.json`, where the slug is the theme name in
+  lowercase with spaces as hyphens and matches the theme id. A
+  theme is data only: a palette, a layout, a background effect,
+  character fields, and optional conditional song rules. Known
+  fields only, so no image assets, no URLs, nothing executable.
 
 ## How to share a chart
 
@@ -40,6 +47,23 @@ here. No server, no accounts, no cost.
    each listing entry against its chart file. Fixing anything it
    flags keeps the submission mergeable.
 4. The moderator merges both, in order. The chart is in The Studio.
+
+## How to share a theme
+
+1. In the game, open **Share** from The Studio or from a theme card
+   in the inventory, choose **Theme**, pick the theme, and check
+   the name, author, and description.
+2. **Prepare submission** validates the theme and prepares two
+   GitHub links: step 1 creates `themes/<slug>/theme.json`, and
+   step 2 adds the listing entry to `index.json`, inside the
+   themes list. A theme too large to prefill rides the copy
+   buttons or the bundle download beside a plain editor link
+   instead.
+3. Submit both proposals, theme file first. The checks run
+   `scripts/validate.py`, which validates every theme and checks
+   each listing entry against its theme file.
+4. The moderator merges both, in order. The theme is in The Studio,
+   ready to install into the inventory and apply.
 
 ## Submission fields
 
@@ -88,6 +112,36 @@ Listing entry fields mirror the chart:
   fingerprint, start offset, format version, difficulty count,
   and `chartSha256` over the chart file's exact bytes.
 
+Theme entries live in the `themes` list beside `charts`, with
+`type: "theme"`. The entry mirrors the theme file, so Discover can
+preview, search, and badge without downloading every theme:
+
+- `id`, `name`, and `author` match the theme file; `title` mirrors
+  `name`. The id is a slug of at most 128 characters, and name and
+  author trim to 1-128 characters.
+- `layout` matches the file. `backgroundEffect` and the character
+  fields (`typography`, `shape`, `density`, `motion`) carry the
+  file values with defaults filled the way the game reads them,
+  and `characterSummary` is the four character labels in one line.
+- `palette` is the eight-color preview subset (background,
+  surface, surfaceHighlight, primary, accent, secondary, text,
+  textDim) matching the file, so the preview mock wears the theme
+  tokens before install.
+- `effectsLevel` is present exactly when the theme file carries
+  it. `formatVersion` matches the file, `description` caps at
+  1000 characters, `submitted` is a date, and `themeSha256` is
+  over the theme file's exact bytes. Known entry fields only.
+
+## How to install a shared theme
+
+Open **The Studio** in the game menu, browse **Discover**, and tap
+a theme. The preview mock wears the theme tokens. **Install**
+downloads the theme file, checks it against the listing hash,
+validates it, and stores it in the inventory, where it applies,
+hides, and removes like a local theme. A chart referencing a
+listed theme offers the same Install action in chart detail, and
+the reference resolves once the theme is installed.
+
 ## How to play a shared chart
 
 Open **The Studio** in the game menu and tap a chart. First Light
@@ -100,15 +154,17 @@ the upload and checks it matches before playing.
 
 ## Repo layout
 
-- `index.json`: the listing the game reads, one entry per chart.
+- `index.json`: the listing the game reads, one entry per chart
+  and per theme.
 - `charts/<slug>/chart.json`: one chart file per folder.
+- `themes/<slug>/theme.json`: one theme file per folder.
 - `scripts/validate.py`: the validator the checks run. It mirrors
   the game's own validators, so a chart that passes here plays in
   the game and the listing entry describes it honestly. Running it
   locally before a submission takes one command:
   `python3 scripts/validate.py`.
 - `.github/workflows/validate.yml`: runs the validator on every
-  pull request that touches charts or the listing.
+  pull request that touches charts, themes, or the listing.
 
 ## A note on the validator
 
@@ -116,7 +172,8 @@ The game's real validators live in the private game repo, so this
 repo cannot run them directly. `scripts/validate.py` is a
 self-contained Python mirror of their rules: chart format and note
 rules, fingerprint form, genre and tags caps and normalization,
-embedded theme definition and bounds, theme reference form, and
-the listing mirrors for metadata and the theme summary. If the two
+embedded and shared theme definitions and bounds, theme reference
+form, and the listing mirrors for metadata, the theme summary,
+and theme entries. If the two
 ever disagree, the game's validators are the authority, and the
 chart that fails in the game is the one that needs fixing.
