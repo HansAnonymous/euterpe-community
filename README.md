@@ -22,9 +22,9 @@ server, no accounts, no cost.
   merged.
 - **One chart per folder.** Each chart lives at
   `charts/<slug>/chart.json`, where the slug is the chart title in
-  lowercase with spaces as hyphens. The chart file is a v1 chart
-  file; the format is documented in the game repo, and the editor
-  in the game writes it.
+  lowercase with spaces as hyphens. The chart file is a v1 or v2
+  chart file; the format is documented in the game repo, and the
+  editor in the game writes v2.
 - **One theme per folder.** Each theme lives at
   `themes/<slug>/theme.json`, where the slug is the theme name in
   lowercase with spaces as hyphens and matches the theme id. A
@@ -72,8 +72,18 @@ listing entry mirrors them, so the listing can search, filter, and
 badge without downloading every chart. The validator cross-checks
 the mirror, and a mismatch fails with a plain reason.
 
-Chart file fields, beyond the v1 core (format version, title,
+Chart file fields, beyond the core (format version, title,
 BPM, duration, audio, difficulties):
+
+- Format v2: `formatVersion: 2` with `mode: "standard"`,
+  `lanes` per difficulty (3 to 8, absent means 4), and hold
+  notes (`type: "hold"` with `durationBeats` above 0, tail
+  inside the song). Notes stay inside the lane count, no head
+  sits inside a hold body in the same lane (a head exactly at
+  the tail is allowed), and the note cap is 500 per lane. A v1
+  chart is standard mode, 4 lanes, all taps, and v2 fields in
+  a v1 file fail validation plainly. Other modes fail until
+  their slices land.
 
 - `genre`: optional. A string trimming to 1-40 characters, casing
   kept as written. Absent means no genre.
@@ -108,6 +118,10 @@ Listing entry fields mirror the chart:
   theme means no summary. Summary name and author cap at 128
   characters; summary palette keys stay inside the preview set
   with hex colors.
+- `mode`, `lanes`, and `holdCount` mirror a v2 chart: the mode,
+  one lane count per difficulty, and the total hold count. A v1
+  entry leaves them out, or carries standard, 4 lanes per
+  difficulty, and 0 holds.
 - The core mirrors stay as before: BPM, duration, audio,
   fingerprint, start offset, format version, difficulty count,
   and `chartSha256` over the chart file's exact bytes.
@@ -170,8 +184,9 @@ the upload and checks it matches before playing.
 
 The game's real validators live in the private game repo, so this
 repo cannot run them directly. `scripts/validate.py` is a
-self-contained Python mirror of their rules: chart format and note
-rules, fingerprint form, genre and tags caps and normalization,
+self-contained Python mirror of their rules: chart format v1 and
+v2 and note rules (lanes, holds, overlaps, scaled caps),
+fingerprint form, genre and tags caps and normalization,
 embedded and shared theme definitions and bounds, theme reference
 form, and the listing mirrors for metadata, the theme summary,
 and theme entries. If the two
