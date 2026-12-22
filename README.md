@@ -75,15 +75,20 @@ the mirror, and a mismatch fails with a plain reason.
 Chart file fields, beyond the core (format version, title,
 BPM, duration, audio, difficulties):
 
-- Format v2: `formatVersion: 2` with `mode: "standard"`,
-  `lanes` per difficulty (3 to 8, absent means 4), and hold
+- Format v2: `formatVersion: 2` with `mode` `"standard"`,
+  `"taiko"`, or `"taiko-vert"`. A standard chart carries
+  `lanes` per difficulty (3 to 8, absent means 4) and hold
   notes (`type: "hold"` with `durationBeats` above 0, tail
   inside the song). Notes stay inside the lane count, no head
   sits inside a hold body in the same lane (a head exactly at
-  the tail is allowed), and the note cap is 500 per lane. A v1
-  chart is standard mode, 4 lanes, all taps, and v2 fields in
-  a v1 file fail validation plainly. Other modes fail until
-  their slices land.
+  the tail is allowed), and the note cap is 500 per lane. A
+  Taiko chart plays on one drum track: each note carries
+  `kind` `"don"` or `"ka"` instead of a lane, with no holds,
+  no two notes at one beat, no `lanes` field, and a cap of
+  2000 notes per difficulty. Wrong-mode fields fail plainly
+  both ways. A v1 chart is standard mode, 4 lanes, all taps,
+  and v2 fields in a v1 file fail validation plainly. Pulse
+  fails until its slice lands.
 
 - `genre`: optional. A string trimming to 1-40 characters, casing
   kept as written. Absent means no genre.
@@ -119,8 +124,11 @@ Listing entry fields mirror the chart:
   characters; summary palette keys stay inside the preview set
   with hex colors.
 - `mode`, `lanes`, and `holdCount` mirror a v2 chart: the mode,
-  one lane count per difficulty, and the total hold count. A v1
-  entry leaves them out, or carries standard, 4 lanes per
+  one lane count per difficulty, and the total hold count. A
+  Taiko entry mirrors `lanes` as one track per difficulty,
+  `holdCount` 0, and `donCount` and `kaCount` totals; a
+  standard entry carrying don or ka counts fails. A v1 entry
+  leaves them out, or carries standard, 4 lanes per
   difficulty, and 0 holds.
 - The core mirrors stay as before: BPM, duration, audio,
   fingerprint, start offset, format version, difficulty count,
@@ -185,7 +193,8 @@ the upload and checks it matches before playing.
 The game's real validators live in the private game repo, so this
 repo cannot run them directly. `scripts/validate.py` is a
 self-contained Python mirror of their rules: chart format v1 and
-v2 and note rules (lanes, holds, overlaps, scaled caps),
+v2 and note rules (lanes, holds, overlaps, scaled caps,
+Taiko kinds and one-track rules),
 fingerprint form, genre and tags caps and normalization,
 embedded and shared theme definitions and bounds, theme reference
 form, and the listing mirrors for metadata, the theme summary,
