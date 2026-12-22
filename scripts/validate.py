@@ -31,6 +31,13 @@ Checks, per chart file (charts/<slug>/chart.json):
     look the chart will not wear.
   - themeRef, when present, is a string that trims to 1-128
     characters with no control characters.
+  - generated, when present, is the procedural seed record
+    (format v2): generator euterpe-procedural-v1, a seed of
+    3-32 lowercase letters, digits, and hyphens, mode
+    matching the chart, lanes matching a standard chart and
+    absent for Taiko, density 5-100, holdChance 0-80 (0 for
+    Taiko), and a durationBeats span holding every note of
+    the single difficulty.
   - mode, when present, is "standard", "taiko", or
     "taiko-vert" (a format v2 field; Pulse refuses plainly
     until its slice lands).
@@ -813,6 +820,105 @@ def check_entry_mirrors(entry, chart, eid):
             fail(f"{where} carries donCount or kaCount, but a v1 chart is standard mode with no don or ka notes.")
 
 
+
+GENERATED_GENERATOR_ID = "euterpe-procedural-v1"
+GENERATED_FIELDS = {
+    "generator", "seed", "mode", "lanes", "density",
+    "holdChance", "durationBeats",
+}
+
+
+def normalize_seed(seed):
+    """Seed text in shareable form, mirroring normalize_seed
+    in game/src/chart.rs. None when nothing usable remains."""
+    if not isinstance(seed, str):
+        return None
+    out = []
+    for char in seed.strip():
+        if char in " _-":
+            char = "-"
+        elif char.isascii() and char.isalnum():
+            char = char.lower()
+        else:
+            return None
+        if char == "-" and (not out or out[-1] == "-"):
+            continue
+        out.append(char)
+    while out and out[-1] == "-":
+        out.pop()
+    text = "".join(out)
+    return text if 3 <= len(text) <= 32 else None
+
+
+def check_generated(data, path, version, mode, taiko, bpm, duration, offset):
+    """Bound the generated seed record and cross-check it
+    against the chart, mirroring validate_generated in
+    game/src/chart.rs. The record must describe this chart:
+    same mode, same lanes, notes inside the span, one
+    difficulty."""
+    if "generated" not in data:
+        return
+    generated = data["generated"]
+    where = f"{path}: generated"
+    if version != 2:
+        fail(f"{where} is a format v2 field: set formatVersion to 2, or leave generated out.")
+    if not isinstance(generated, dict):
+        fail(f"{where} must be an object recording the seed and parameters.")
+        return
+    for field in generated:
+        if field not in GENERATED_FIELDS:
+            fail(f"{where}.{field} is not a known generated field.")
+    if generated.get("generator") != GENERATED_GENERATOR_ID:
+        fail(f"{where}.generator is {short_repr(generated.get('generator'))}, but this repo reads {GENERATED_GENERATOR_ID!r}. A seed from another generator would not reproduce this chart.")
+    if normalize_seed(generated.get("seed")) is None:
+        fail(f"{where}.seed {short_repr(generated.get('seed'))} is not a usable seed: seeds are 3 to 32 lowercase letters, digits, and hyphens, like 'k7p4-9x2m'.")
+    if generated.get("mode") != mode:
+        fail(f"{where}.mode is {short_repr(generated.get('mode'))}, but the chart mode is {mode!r}. The seed record has to describe this chart.")
+    density = generated.get("density")
+    if not isinstance(density, int) or isinstance(density, bool) or not 5 <= density <= 100:
+        fail(f"{where}.density is {short_repr(density)}; density runs 5 to 100.")
+    hold_chance = generated.get("holdChance")
+    if not isinstance(hold_chance, int) or isinstance(hold_chance, bool) or not 0 <= hold_chance <= 80:
+        fail(f"{where}.holdChance is {short_repr(hold_chance)}; hold chance runs 0 to 80.")
+    difficulties = data.get("difficulties")
+    difficulties = difficulties if isinstance(difficulties, list) else []
+    if taiko:
+        if "lanes" in generated:
+            fail(f"{where}.lanes is a standard-mode field: a Taiko seed record leaves lanes out.")
+        if hold_chance != 0:
+            fail(f"{where}.holdChance must be 0 for Taiko: Taiko notes are single don and ka hits.")
+    else:
+        lanes = generated.get("lanes")
+        if not isinstance(lanes, int) or isinstance(lanes, bool) or not MIN_LANES <= lanes <= MAX_LANES:
+            fail(f"{where}.lanes must be {MIN_LANES} to {MAX_LANES} for a standard chart.")
+        elif any(
+            isinstance(d, dict) and d.get("lanes", DEFAULT_LANES) != lanes
+            for d in difficulties
+        ):
+            fail(f"{where}.lanes is {lanes}, but a difficulty uses a different lane count. The seed record has to describe this chart.")
+    span = generated.get("durationBeats")
+    if not is_number(span) or span < 4 or (span * 2) != int(span * 2):
+        fail(f"{where}.durationBeats is {short_repr(span)}; the generated span is a whole or half beat count of at least 4.")
+        span = None
+    if span is not None and bpm is not None and duration is not None:
+        span_end = LEAD_IN_SECONDS + offset + span * 60.0 / bpm
+        if span_end > duration + 1e-9:
+            fail(f"{where}.durationBeats is {span}, ending at {span_end:.2f} s, past the chart length of {duration} s. The generated span has to fit the song.")
+    if len(difficulties) != 1:
+        fail(f"{where} rides a chart with {len(difficulties)} difficulties; a generated chart has one difficulty.")
+    elif span is not None:
+        notes = difficulties[0].get("notes") if isinstance(difficulties[0], dict) else None
+        for note in notes or []:
+            if not isinstance(note, dict) or not is_number(note.get("beat")):
+                continue
+            end = note["beat"]
+            if note.get("type") == "hold" and is_number(note.get("durationBeats")):
+                end += note["durationBeats"]
+            if note["beat"] >= span or end > span:
+                fail(f"{where}.durationBeats is {span}, but a note at beat {note['beat']} runs past it. The seed record has to describe this chart.")
+                break
+
+
 def check_chart(path, offset=0.0):
     """Validate one chart file. Returns the parsed file or None."""
     data = load_json(path)
@@ -965,6 +1071,7 @@ def check_chart(path, offset=0.0):
         for (lane_a, beat_a, dur_a), (lane_b, beat_b, _dur_b) in zip(placed, placed[1:]):
             if lane_a == lane_b and dur_a is not None and beat_b < beat_a + dur_a:
                 fail(f"{path}: difficulty {did!r} has a note at beat {beat_b} in lane {lane_b} inside the hold that runs from beat {beat_a} to {beat_a + dur_a}. Notes in one lane cannot overlap a hold body.")
+    check_generated(data, path, version, mode, taiko, bpm, duration, offset)
     return data
 
 
