@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate The Studio's charts and listing.
+"""Validate The Studio's charts, themes, and listing.
 
 Self-contained (standard library only), mirroring the game's own
 validators (game/src/chart.rs and src/song.rs for charts,
@@ -37,6 +37,15 @@ Checks, per chart file (charts/<slug>/chart.json):
     notes at the same beat and lane, and its time (2 s lead-in +
     start offset + beat * 60/bpm) is inside the song.
 
+Checks, per theme file (themes/<slug>/theme.json):
+  - a strict theme definition mirroring validateSharedTheme in
+    game/theme.js: at most 8192 bytes serialized, known fields
+    only (top level and palette, so no assets or URLs), format
+    version 1, slug id of at most 128 characters, name and
+    author trimming to 1-128 characters, layout, background
+    effect, character fields, semantic colors, conditional
+    song rules, effects level, and all ten palette colors.
+
 Checks, per index.json entry:
   - id is unique, path is charts/<slug>/chart.json and the file
     exists, chartSha256 is the SHA-256 of the file's bytes.
@@ -56,7 +65,15 @@ Checks, per index.json entry:
     summarizes as embedded. No song theme means no summary.
     Summary name and author cap at 128 characters; summary
     palette keys stay inside the preview set with hex colors.
-  - every chart file has a listing entry, and every entry has a file.
+  - a theme entry (in the themes list, type "theme") mirrors
+    its theme file: id, name, title, author, layout, background
+    effect and character fields with defaults filled the way
+    the file reads, the character summary, the eight-color
+    preview palette, effects level present exactly when the
+    file carries it, format version, and themeSha256 over the
+    file's bytes. Known entry fields only.
+  - every chart and theme file has a listing entry, and every
+    entry has a file.
 
 Usage: python3 scripts/validate.py  (from the repo root)
 Exits 0 when everything passes, 1 with the problems listed.
@@ -144,6 +161,37 @@ RULE_MODES = ("standard", "taiko", "taiko-vert", "pulse")
 THEME_PREVIEW_FIELDS = ["background", "surface", "primary", "accent", "secondary"]
 SUMMARY_PALETTE_FIELDS = set(THEME_PREVIEW_FIELDS) | {"accent2"}
 SUMMARY_FIELDS = {"name", "author", "kind", "ref", "palette"}
+
+# A shared theme entry (phase 1): the preview palette is the
+# eight interface colors, enough for Discover to wear the
+# theme tokens before install. Character defaults and labels
+# mirror game/theme.js; the summary line joins the four
+# labels. Entry fields are known-fields-only, like the theme
+# definition itself.
+THEME_ENTRY_PREVIEW_FIELDS = [
+    "background", "surface", "surfaceHighlight", "primary",
+    "accent", "secondary", "text", "textDim",
+]
+THEME_ENTRY_FIELDS = {
+    "type", "id", "name", "title", "author", "description",
+    "layout", "backgroundEffect", "typography", "shape",
+    "density", "motion", "characterSummary", "palette",
+    "effectsLevel", "formatVersion", "path", "themeSha256",
+    "submitted",
+}
+CHARACTER_DEFAULTS = {
+    "typography": "calm",
+    "shape": "soft",
+    "density": "regular",
+    "motion": "soft",
+}
+CHARACTER_LABELS = {
+    "typography": {"technical": "Technical", "rounded": "Rounded", "calm": "Calm"},
+    "shape": {"sharp": "Sharp", "soft": "Soft", "pill": "Pill"},
+    "density": {"compact": "Compact", "regular": "Regular", "airy": "Airy"},
+    "motion": {"snappy": "Snappy", "soft": "Soft", "calm": "Calm"},
+}
+DESCRIPTION_MAX_LENGTH = 1000
 
 # Sentinel for a present field whose shape already failed, so
 # mirror comparisons skip it instead of cascading a second
@@ -402,14 +450,14 @@ def song_rule_errors(rule, index):
     return problems
 
 
-def embedded_theme_errors(theme):
+def embedded_theme_errors(theme, label="embedded theme"):
     """Problems with an embedded theme definition, mirroring
     validateEmbeddedTheme in game/theme.js: the serialized cap,
     known fields only at the top level and in the palette, then
     the theme definition itself. An empty list means valid."""
     if not isinstance(theme, dict):
         return [
-            f"theme is {short_repr(theme)}, but an embedded theme "
+            f"theme is {short_repr(theme)}, but the {label} "
             "must be a theme definition object."
         ]
     problems = []
@@ -418,81 +466,81 @@ def embedded_theme_errors(theme):
             json.dumps(theme, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         )
     except (TypeError, ValueError, UnicodeEncodeError):
-        problems.append("embedded theme is invalid: it cannot be serialized as JSON text.")
+        problems.append(f"{label} is invalid: it cannot be serialized as JSON text.")
     else:
         if size > EMBEDDED_THEME_MAX_BYTES:
             problems.append(
-                f"embedded theme is invalid: it serializes to {size} bytes, "
+                f"{label} is invalid: it serializes to {size} bytes, "
                 f"over the cap of {EMBEDDED_THEME_MAX_BYTES} bytes."
             )
     for field in theme:
         if field not in THEME_FIELDS:
             problems.append(
-                f"embedded theme is invalid: {field} is not a known theme field."
+                f"{label} is invalid: {field} is not a known theme field."
             )
     palette = theme.get("palette")
     if isinstance(palette, dict):
         for field in palette:
             if field not in PALETTE_FIELDS:
                 problems.append(
-                    f"embedded theme is invalid: palette.{field} is not a known palette color."
+                    f"{label} is invalid: palette.{field} is not a known palette color."
                 )
     if theme.get("formatVersion") != 1 or isinstance(theme.get("formatVersion"), bool):
         problems.append(
-            "embedded theme is invalid: formatVersion must be 1, "
+            f"{label} is invalid: formatVersion must be 1, "
             f"got {short_repr(theme.get('formatVersion'))}."
         )
     for field in ("id", "name", "author"):
         if not isinstance(theme.get(field), str) or not theme.get(field):
             problems.append(
-                f"embedded theme is invalid: {field} must be a non-empty string."
+                f"{label} is invalid: {field} must be a non-empty string."
             )
     if theme.get("layout") not in THEME_LAYOUTS:
         problems.append(
-            f"embedded theme is invalid: layout must be {quoted_list(THEME_LAYOUTS)}, "
+            f"{label} is invalid: layout must be {quoted_list(THEME_LAYOUTS)}, "
             f"got {short_repr(theme.get('layout'))}."
         )
     if "backgroundEffect" in theme and theme["backgroundEffect"] not in BACKGROUND_EFFECTS:
         problems.append(
-            "embedded theme is invalid: backgroundEffect must be "
+            f"{label} is invalid: backgroundEffect must be "
             f"{quoted_list(BACKGROUND_EFFECTS)}, got {short_repr(theme['backgroundEffect'])}."
         )
     if "effectsLevel" in theme and theme["effectsLevel"] not in EFFECTS_LEVELS:
         problems.append(
-            "embedded theme is invalid: effectsLevel must be "
+            f"{label} is invalid: effectsLevel must be "
             f"{quoted_list(EFFECTS_LEVELS)}, got {short_repr(theme['effectsLevel'])}."
         )
     for field, allowed in CHARACTER_FIELDS.items():
         if field in theme and theme[field] not in allowed:
             problems.append(
-                f"embedded theme is invalid: {field} must be {quoted_list(allowed)}, "
+                f"{label} is invalid: {field} must be {quoted_list(allowed)}, "
                 f"got {short_repr(theme[field])}."
             )
     if "semantic" in theme:
         semantic = theme["semantic"]
         if not isinstance(semantic, dict):
             problems.append(
-                "embedded theme is invalid: semantic must be an object with "
+                f"{label} is invalid: semantic must be an object with "
                 "success, warning, and error colors."
             )
         else:
             for field, value in semantic.items():
                 if field not in SEMANTIC_FIELDS:
                     problems.append(
-                        f"embedded theme is invalid: semantic.{field} is not a known semantic color."
+                        f"{label} is invalid: semantic.{field} is not a known semantic color."
                     )
                 elif not isinstance(value, str) or not HEX_COLOR_RE.match(value):
                     problems.append(
-                        f"embedded theme is invalid: semantic.{field} must be a hex color "
+                        f"{label} is invalid: semantic.{field} must be a hex color "
                         f'like "#3ddc84", got {short_repr(value)}.'
                     )
     if "songRules" in theme:
         rules = theme["songRules"]
         if not isinstance(rules, list):
-            problems.append("embedded theme is invalid: songRules must be a list of rules.")
+            problems.append(f"{label} is invalid: songRules must be a list of rules.")
         elif len(rules) > SONG_RULES_MAX:
             problems.append(
-                f"embedded theme is invalid: songRules has {len(rules)} rules, "
+                f"{label} is invalid: songRules has {len(rules)} rules, "
                 f"over the cap of {SONG_RULES_MAX}."
             )
         else:
@@ -500,14 +548,14 @@ def embedded_theme_errors(theme):
                 problems.extend(song_rule_errors(rule, index))
     if not isinstance(palette, dict):
         problems.append(
-            "embedded theme is invalid: palette must be an object with all ten colors."
+            f"{label} is invalid: palette must be an object with all ten colors."
         )
     else:
         for field in PALETTE_FIELDS:
             value = palette.get(field)
             if not isinstance(value, str) or not HEX_COLOR_RE.match(value):
                 problems.append(
-                    f"embedded theme is invalid: palette.{field} must be a hex color "
+                    f"{label} is invalid: palette.{field} must be a hex color "
                     f'like "#4dd0ff", got {short_repr(value)}.'
                 )
     return problems
@@ -778,6 +826,132 @@ def check_chart(path, offset=0.0):
     return data
 
 
+
+def shared_theme_errors(theme):
+    """Problems with a theme shared through The Studio,
+    mirroring validateSharedTheme in game/theme.js: the
+    strict definition rules, plus the listing caps. The id
+    is a slug, because it is the identity charts reference
+    and the folder the file lives in."""
+    problems = embedded_theme_errors(theme, label="theme")
+    if not isinstance(theme, dict):
+        return problems
+    tid = theme.get("id")
+    if isinstance(tid, str) and tid:
+        if not SLUG_RE.match(tid) or len(tid) > THEME_SUMMARY_TEXT_MAX:
+            problems.append(
+                f"theme is invalid: id {short_repr(tid)} must be a slug of "
+                "lowercase letters, digits, and hyphens, at most "
+                f"{THEME_SUMMARY_TEXT_MAX} characters."
+            )
+    for field in ("name", "author"):
+        value = theme.get(field)
+        if isinstance(value, str) and value:
+            if not value.strip() or len(value.strip()) > THEME_SUMMARY_TEXT_MAX:
+                problems.append(
+                    f"theme is invalid: {field} must trim to 1 to "
+                    f"{THEME_SUMMARY_TEXT_MAX} characters."
+                )
+    return problems
+
+
+def theme_character(theme):
+    """Character fields with defaults filled the way
+    themeCharacter in game/theme.js reads them."""
+    character = {}
+    for field, allowed in CHARACTER_FIELDS.items():
+        value = theme.get(field) if isinstance(theme, dict) else None
+        character[field] = value if value in allowed else CHARACTER_DEFAULTS[field]
+    return character
+
+
+def theme_character_summary(theme):
+    character = theme_character(theme)
+    return " · ".join(
+        CHARACTER_LABELS[field][character[field]]
+        for field in ("typography", "shape", "density", "motion")
+    )
+
+
+def check_theme(path):
+    """Validate one theme file. Returns the parsed file or None."""
+    data = load_json(path)
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        fail(f"{path}: the theme is not a JSON object.")
+        return None
+    for problem in shared_theme_errors(data):
+        fail(f"{path}: {problem}")
+    return data
+
+
+def check_theme_entry(entry, theme, eid):
+    """A theme listing entry mirrors its theme file, so
+    Discover can preview, search, and badge without
+    downloading every theme and never claims a look the
+    file does not carry."""
+    where = f"index.json: theme entry {eid!r}"
+    for field in entry:
+        if field not in THEME_ENTRY_FIELDS:
+            fail(f"{where}: {field} is not a known theme entry field.")
+    if entry.get("type") != "theme":
+        fail(f"{where}: type is {short_repr(entry.get('type'))}, but a theme entry carries type \"theme\".")
+    if entry.get("id") != theme.get("id"):
+        fail(f"{where} says id is {short_repr(entry.get('id'))}, but the theme file says {short_repr(theme.get('id'))}.")
+    for field in ("name", "author"):
+        want = theme.get(field)
+        want = want.strip() if isinstance(want, str) else want
+        if entry.get(field) != want:
+            fail(f"{where} says {field} is {short_repr(entry.get(field))}, but the theme file says {short_repr(want)}.")
+    if entry.get("title") != entry.get("name"):
+        fail(f"{where} says title is {short_repr(entry.get('title'))}, but a theme entry title mirrors its name {short_repr(entry.get('name'))}.")
+    if "description" in entry:
+        description = entry["description"]
+        if not isinstance(description, str) or len(description.strip()) > DESCRIPTION_MAX_LENGTH:
+            fail(f"{where}: description must be a string of at most {DESCRIPTION_MAX_LENGTH} characters.")
+    if entry.get("layout") != theme.get("layout"):
+        fail(f"{where} says layout is {short_repr(entry.get('layout'))}, but the theme file says {short_repr(theme.get('layout'))}.")
+    want_background = theme.get("backgroundEffect")
+    if want_background not in BACKGROUND_EFFECTS:
+        want_background = "grid"
+    if entry.get("backgroundEffect") != want_background:
+        fail(f"{where} says backgroundEffect is {short_repr(entry.get('backgroundEffect'))}, but the theme file reads {short_repr(want_background)}.")
+    character = theme_character(theme)
+    for field in ("typography", "shape", "density", "motion"):
+        if entry.get(field) != character[field]:
+            fail(f"{where} says {field} is {short_repr(entry.get(field))}, but the theme file reads {short_repr(character[field])}.")
+    want_summary = theme_character_summary(theme)
+    if entry.get("characterSummary") != want_summary:
+        fail(f"{where} says characterSummary is {short_repr(entry.get('characterSummary'))}, but the theme file reads {short_repr(want_summary)}.")
+    palette = entry.get("palette")
+    theme_palette = theme.get("palette") if isinstance(theme.get("palette"), dict) else {}
+    if not isinstance(palette, dict):
+        fail(f"{where}: palette must be an object with the eight preview colors.")
+    else:
+        for field in palette:
+            if field not in THEME_ENTRY_PREVIEW_FIELDS:
+                fail(f"{where}: palette.{field} is not a known preview color.")
+        for field in THEME_ENTRY_PREVIEW_FIELDS:
+            want = theme_palette.get(field)
+            want = want.lower() if isinstance(want, str) else want
+            got = palette.get(field)
+            got = got.lower() if isinstance(got, str) else got
+            if got != want:
+                fail(f"{where} says palette.{field} is {short_repr(palette.get(field))}, but the theme file says {short_repr(theme_palette.get(field))}.")
+    if ("effectsLevel" in theme) != ("effectsLevel" in entry) or (
+        "effectsLevel" in theme and entry.get("effectsLevel") != theme.get("effectsLevel")
+    ):
+        fail(f"{where} says effectsLevel is {short_repr(entry.get('effectsLevel'))}, but the theme file says {short_repr(theme.get('effectsLevel'))}; the entry carries it exactly when the file does.")
+    if entry.get("formatVersion") != theme.get("formatVersion"):
+        fail(f"{where} says formatVersion is {short_repr(entry.get('formatVersion'))}, but the theme file says {short_repr(theme.get('formatVersion'))}.")
+    submitted = entry.get("submitted")
+    if submitted is not None and (
+        not isinstance(submitted, str)
+        or not re.match(r"^\d{4}-\d{2}-\d{2}$", submitted)
+    ):
+        fail(f"{where}: submitted is {short_repr(submitted)}, but it is a date like \"2026-12-21\".")
+
 def main():
     # Problem messages quote submitted values; a value with
     # characters the terminal encoding cannot carry must not
@@ -789,9 +963,11 @@ def main():
     index_path = ROOT / "index.json"
     index = load_json(index_path)
     chart_files = sorted((ROOT / "charts").glob("*/chart.json")) if (ROOT / "charts").is_dir() else []
-    if not chart_files:
-        fail("no chart files found under charts/.")
+    theme_files = sorted((ROOT / "themes").glob("*/theme.json")) if (ROOT / "themes").is_dir() else []
+    if not chart_files and not theme_files:
+        fail("no chart files found under charts/ and no theme files under themes/.")
     listed_paths = set()
+    listed_theme_paths = set()
     if index is not None:
         if not isinstance(index, dict):
             fail("index.json: the listing is not a JSON object.")
@@ -853,6 +1029,38 @@ def main():
                 check_entry_mirrors(entry, chart, eid)
                 if not isinstance(entry.get("title"), str) or not entry.get("title", "").strip():
                     fail(f"index.json: entry {eid!r} has no title.")
+            themes = index.get("themes", [])
+            if not isinstance(themes, list):
+                fail("index.json: the listing themes list is not a list.")
+                themes = []
+            seen_theme_ids = set()
+            for entry in themes:
+                if not isinstance(entry, dict):
+                    fail("index.json: a theme entry is not an object.")
+                    continue
+                eid = entry.get("id")
+                if not isinstance(eid, str) or not eid:
+                    fail("index.json: a theme entry has no id.")
+                    continue
+                if eid in seen_theme_ids:
+                    fail(f"index.json: two theme entries have the id {eid!r}.")
+                seen_theme_ids.add(eid)
+                path = entry.get("path")
+                if path != f"themes/{eid}/theme.json":
+                    fail(f"index.json: theme entry {eid!r} has path {short_repr(path)}, but it must be themes/{eid}/theme.json.")
+                    continue
+                listed_theme_paths.add(path)
+                theme_path = ROOT / path
+                if not theme_path.is_file():
+                    fail(f"index.json: theme entry {eid!r} points at {path}, but that file does not exist.")
+                    continue
+                theme = check_theme(theme_path)
+                if theme is None:
+                    continue
+                want_hash = sha256_file(theme_path)
+                if entry.get("themeSha256") != want_hash:
+                    fail(f"index.json: theme entry {eid!r} says themeSha256 is {entry.get('themeSha256')!r}, but {path} hashes to {want_hash}.")
+                check_theme_entry(entry, theme, eid)
     # Every chart file is validated once: listed ones above (with
     # their entry's offset), orphans here with offset 0, and all of
     # them when the listing itself is unusable.
@@ -862,12 +1070,18 @@ def main():
             if index is not None and isinstance(index, dict) and isinstance(index.get("charts"), list):
                 fail(f"{rel}: the chart file has no entry in index.json.")
             check_chart(path)
+    for path in theme_files:
+        rel = str(path.relative_to(ROOT))
+        if rel not in listed_theme_paths:
+            if index is not None and isinstance(index, dict) and isinstance(index.get("charts"), list):
+                fail(f"{rel}: the theme file has no entry in index.json.")
+            check_theme(path)
     if errors:
         print(f"{len(errors)} problem(s):")
         for e in errors:
             print(f"  - {e}")
         return 1
-    print(f"OK: {len(chart_files)} chart(s) and the listing validate.")
+    print(f"OK: {len(chart_files)} chart(s), {len(theme_files)} theme(s), and the listing validate.")
     return 0
 
 
