@@ -11,7 +11,7 @@ the private game repo, so this repo cannot run them directly; if
 the two ever disagree, the game's validators are the authority.
 
 Checks, per chart file (charts/<slug>/chart.json):
-  - formatVersion is 1, title is non-empty, bpm is 30-400,
+  - formatVersion is 1 or 2, title is non-empty, bpm is 30-400,
     durationSeconds is above 0 and at most 600.
   - audio is "first-light" or "sha256:<64 lowercase hex>".
     A First Light chart must be 120 BPM and at most 52 s long.
@@ -31,11 +31,19 @@ Checks, per chart file (charts/<slug>/chart.json):
     look the chart will not wear.
   - themeRef, when present, is a string that trims to 1-128
     characters with no control characters.
-  - at least one difficulty, each with a slug id, a name, and at
-    least one note (at most 2000 per difficulty).
-  - each note: beat >= 0, lane 0-3, type "tap" when given, no two
-    notes at the same beat and lane, and its time (2 s lead-in +
-    start offset + beat * 60/bpm) is inside the song.
+  - mode, when present, is "standard" (a format v2 field; other
+    modes refuse until their slices land).
+  - at least one difficulty, each with a slug id, a name, lanes
+    3-8 in v2 (default 4; v1 is always 4), and at least one note
+    (at most 500 per lane: 2000 at 4 lanes, 4000 at 8).
+  - each note: beat >= 0, lane inside the difficulty lane count,
+    type "tap" or, in v2, "hold" with durationBeats above 0 and
+    its tail inside the song. A tap carries no durationBeats.
+    No two notes at the same beat and lane, no note head inside
+    a hold body in the same lane (a head exactly at the tail is
+    allowed), and its time (2 s lead-in + start offset + beat *
+    60/bpm) is inside the song. Unknown fields are tolerated,
+    except v2 fields in a v1 file, which refuse plainly.
 
 Checks, per theme file (themes/<slug>/theme.json):
   - a strict theme definition mirroring validateSharedTheme in
@@ -53,6 +61,10 @@ Checks, per index.json entry:
     formatVersion match the chart file; difficultyCount matches
     the chart's difficulty count; audioSha256 matches the
     fingerprint in audio (or is null for First Light).
+  - mode, lanes (per difficulty), and holdCount mirror the
+    chart file. A v2 entry carries all three exactly; a v1
+    entry leaves them out or carries standard, 4 lanes per
+    difficulty, and 0 holds.
   - genre and tags mirror the chart file: the same normalized
     values on both sides, or absent on both sides. An entry
     claiming metadata the chart lacks, or a chart carrying
@@ -93,6 +105,9 @@ MIN_BPM = 30.0
 MAX_BPM = 400.0
 MAX_SONG_DURATION_SECONDS = 600.0
 MAX_NOTES_PER_DIFFICULTY = 2000
+MIN_LANES = 3
+MAX_LANES = 8
+DEFAULT_LANES = 4
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -737,6 +752,32 @@ def check_entry_mirrors(entry, chart, eid):
             "tags, or both leave them out."
         )
     check_theme_summary(entry, chart, where)
+    difficulties = chart.get("difficulties") or []
+    chart_mode = chart.get("mode") or "standard"
+    chart_lanes = [
+        d.get("lanes", DEFAULT_LANES) if isinstance(d, dict) else DEFAULT_LANES
+        for d in difficulties
+    ]
+    chart_holds = sum(
+        1
+        for d in difficulties if isinstance(d, dict)
+        for n in (d.get("notes") or [])
+        if isinstance(n, dict) and n.get("type") == "hold"
+    )
+    if chart.get("formatVersion") == 2:
+        if entry.get("mode") != chart_mode:
+            fail(f"{where} says mode is {short_repr(entry.get('mode'))}, but the chart file says {short_repr(chart_mode)}; the listing mode mirrors the chart mode.")
+        if entry.get("lanes") != chart_lanes:
+            fail(f"{where} says lanes are {short_repr(entry.get('lanes'))}, but the chart file says {short_repr(chart_lanes)}; the listing lanes mirror the chart lane counts.")
+        if entry.get("holdCount") != chart_holds:
+            fail(f"{where} says holdCount is {short_repr(entry.get('holdCount'))}, but the chart file has {chart_holds} hold(s); the listing holdCount mirrors the chart holds.")
+    else:
+        if "mode" in entry and entry.get("mode") != "standard":
+            fail(f"{where} says mode is {short_repr(entry.get('mode'))}, but a v1 chart is standard mode.")
+        if "lanes" in entry and entry.get("lanes") != chart_lanes:
+            fail(f"{where} says lanes are {short_repr(entry.get('lanes'))}, but a v1 chart has 4 lanes per difficulty.")
+        if "holdCount" in entry and entry.get("holdCount") != 0:
+            fail(f"{where} says holdCount is {short_repr(entry.get('holdCount'))}, but a v1 chart has no holds.")
 
 
 def check_chart(path, offset=0.0):
@@ -750,8 +791,15 @@ def check_chart(path, offset=0.0):
     title = data.get("title")
     if not isinstance(title, str) or not title.strip():
         fail(f"{path}: the chart has no title.")
-    if data.get("formatVersion") != 1:
-        fail(f"{path}: formatVersion is {data.get('formatVersion')!r}, but this repo reads version 1.")
+    version = data.get("formatVersion")
+    if version not in (1, 2) or isinstance(version, bool):
+        fail(f"{path}: formatVersion is {version!r}, but this repo reads versions 1 and 2.")
+        version = 1
+    mode = data.get("mode", "standard")
+    if mode != "standard":
+        fail(f"{path}: mode is {mode!r}, but this game only plays standard mode charts so far.")
+    if version == 1 and "mode" in data:
+        fail(f"{path}: mode is a format v2 field: set formatVersion to 2, or leave mode out.")
     bpm = data.get("bpm")
     if not isinstance(bpm, (int, float)) or isinstance(bpm, bool) or bpm < MIN_BPM or bpm > MAX_BPM:
         fail(f"{path}: bpm is {bpm!r}, but BPM must be between {MIN_BPM} and {MAX_BPM}.")
@@ -794,13 +842,22 @@ def check_chart(path, offset=0.0):
             fail(f"{path}: difficulty id {did!r} is not a slug (lowercase letters, digits and hyphens).")
         if not isinstance(d.get("name"), str) or not d.get("name", "").strip():
             fail(f"{path}: difficulty {did!r} has no name.")
+        lanes = d.get("lanes", DEFAULT_LANES)
+        if version == 1 and "lanes" in d and lanes != DEFAULT_LANES:
+            fail(f"{path}: difficulty {did!r} sets lanes to {lanes!r}, but lane counts are a format v2 field: set formatVersion to 2, or leave lanes out for the v1 4 lanes.")
+            lanes = DEFAULT_LANES
+        if not isinstance(lanes, int) or isinstance(lanes, bool) or lanes < MIN_LANES or lanes > MAX_LANES:
+            fail(f"{path}: difficulty {did!r} has lanes {lanes!r}, but standard charts run {MIN_LANES} to {MAX_LANES} lanes.")
+            lanes = DEFAULT_LANES
         notes = d.get("notes")
         if not isinstance(notes, list) or not notes:
             fail(f"{path}: difficulty {did!r} has no notes.")
             continue
-        if len(notes) > MAX_NOTES_PER_DIFFICULTY:
-            fail(f"{path}: difficulty {did!r} has {len(notes)} notes, over the {MAX_NOTES_PER_DIFFICULTY} limit.")
+        cap = MAX_NOTES_PER_DIFFICULTY if version == 1 else 500 * lanes
+        if len(notes) > cap:
+            fail(f"{path}: difficulty {did!r} has {len(notes)} notes, over the {cap} limit for {lanes} lanes.")
         seen = set()
+        placed = []
         for i, note in enumerate(notes):
             if not isinstance(note, dict):
                 fail(f"{path}: difficulty {did!r} note {i} is not an object.")
@@ -810,19 +867,38 @@ def check_chart(path, offset=0.0):
             if not isinstance(beat, (int, float)) or isinstance(beat, bool) or beat < 0:
                 fail(f"{path}: difficulty {did!r} note {i} has beat {beat!r}, but beats are 0 or above.")
                 continue
-            if not isinstance(lane, int) or isinstance(lane, bool) or lane < 0 or lane > 3:
-                fail(f"{path}: difficulty {did!r} note {i} has lane {lane!r}, but lanes are 0-3.")
+            if not isinstance(lane, int) or isinstance(lane, bool) or lane < 0 or lane >= lanes:
+                fail(f"{path}: difficulty {did!r} note {i} has lane {lane!r}, but this difficulty has {lanes} lanes, so lanes run 0 to {lanes - 1}.")
                 continue
             ntype = note.get("type", "tap")
-            if ntype != "tap":
-                fail(f"{path}: difficulty {did!r} note {i} has type {ntype!r}, but v1 charts are tap-only.")
+            duration_beats = note.get("durationBeats")
+            if ntype == "tap":
+                if "durationBeats" in note:
+                    fail(f"{path}: difficulty {did!r} note {i} is a tap with durationBeats; a tap has no duration. Use type \"hold\" for a hold note.")
+            elif ntype == "hold":
+                if version == 1:
+                    fail(f"{path}: difficulty {did!r} note {i} is a hold note; holds are a format v2 feature. Set formatVersion to 2 to use them.")
+                if not is_number(duration_beats) or duration_beats <= 0:
+                    fail(f"{path}: difficulty {did!r} note {i} is a hold without a usable durationBeats; a hold needs a duration above 0 beats.")
+                    duration_beats = None
+                elif bpm is not None and duration is not None:
+                    end_when = LEAD_IN_SECONDS + offset + (beat + duration_beats) * 60.0 / bpm
+                    if end_when >= duration:
+                        fail(f"{path}: difficulty {did!r} note {i} hold ends at beat {beat + duration_beats} ({end_when:.2f} s), past the end of the {duration} s song.")
+            else:
+                fail(f"{path}: difficulty {did!r} note {i} has type {ntype!r}, but notes are \"tap\" or \"hold\".")
             if (beat, lane) in seen:
                 fail(f"{path}: difficulty {did!r} has two notes at beat {beat} lane {lane}.")
             seen.add((beat, lane))
+            placed.append((lane, beat, duration_beats if ntype == "hold" and is_number(duration_beats) else None))
             if bpm is not None and duration is not None:
                 when = LEAD_IN_SECONDS + offset + beat * 60.0 / bpm
                 if when >= duration:
                     fail(f"{path}: difficulty {did!r} note {i} at beat {beat} lands at {when:.2f} s, past the end of the {duration} s song.")
+        placed.sort(key=lambda item: (item[0], item[1]))
+        for (lane_a, beat_a, dur_a), (lane_b, beat_b, _dur_b) in zip(placed, placed[1:]):
+            if lane_a == lane_b and dur_a is not None and beat_b < beat_a + dur_a:
+                fail(f"{path}: difficulty {did!r} has a note at beat {beat_b} in lane {lane_b} inside the hold that runs from beat {beat_a} to {beat_a + dur_a}. Notes in one lane cannot overlap a hold body.")
     return data
 
 
