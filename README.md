@@ -1,23 +1,30 @@
 # The Studio
 
 The shared community place for [Euterpe](https://euterpe-kappa.vercel.app/),
-a web rhythm game. This repo holds chart files, theme files, and one
-`index.json` listing. The game fetches the listing, plays charts
-straight from here, and installs themes into the inventory. No
-server, no accounts, no cost.
+a web rhythm game. This repo holds chart files, theme files,
+created song definitions, and one `index.json` listing. The
+game fetches the listing, plays charts straight from here,
+and installs themes and created songs into the inventory.
+No server, no accounts, no cost.
 
 ## The rules
 
-- **Charts and themes only. No audio is hosted here.** A chart for an uploaded
-  song names that song by its SHA-256 fingerprint
-  (`"sha256:<64 lowercase hex>"` in the chart's `audio` field), and
-  the player must have that audio file in a local song library.
-  First Light charts play right away, since First Light is built
-  into the game.
+- **Charts, themes, and created song definitions. No audio is hosted here.**
+  A chart for an uploaded song names that song by its SHA-256
+  fingerprint (`"sha256:<64 lowercase hex>"` in the chart's
+  `audio` field), and the player must have that audio file in
+  a local song library. First Light charts play right away,
+  since First Light is built into the game. A chart on a
+  created song names the definition by hash
+  (`"created:<64 lowercase hex>"`), and the definition lists
+  beside the chart, so a player installs both and plays with
+  no audio file.
 - **The moderator merges.** A submission opens as pull requests;
-  the moderator reviews and merges them, chart file first, then the
-  listing entry, so the listing never points at a chart that is not
-  there yet. Merged charts show up in The Studio within minutes.
+  the moderator reviews and merges them, content files first,
+  then the listing entry, so the listing never points at a
+  file that is not there yet. A chart with its created song
+  merges definition file, chart file, then listing entries.
+  Merged content shows up in The Studio within minutes.
   Anything off, broken, or not the submitter's to share does not get
   merged.
 - **One chart per folder.** Each chart lives at
@@ -25,6 +32,15 @@ server, no accounts, no cost.
   lowercase with spaces as hyphens. The chart file is a v1 or v2
   chart file; the format is documented in the game repo, and the
   editor in the game writes v2.
+- **One created song per folder.** Each song definition lives at
+  `songs/<slug>/song.json`, where the slug is the song title in
+  lowercase with spaces as hyphens. The file is the canonical
+  definition text exactly, with no trailing newline, so its
+  SHA-256 hash is the definition identity the listing entry
+  and any chart reference name. A definition is data only:
+  title, author, genre and tags, BPM, key, scale, swing,
+  tracks, patterns, and sections, with strict caps. The game
+  renders it in the browser; no audio travels.
 - **One theme per folder.** Each theme lives at
   `themes/<slug>/theme.json`, where the slug is the theme name in
   lowercase with spaces as hyphens and matches the theme id. A
@@ -47,6 +63,40 @@ server, no accounts, no cost.
    each listing entry against its chart file. Fixing anything it
    flags keeps the submission mergeable.
 4. The moderator merges both, in order. The chart is in The Studio.
+
+## How to share a created song
+
+1. In the game, open **Share** from Music Creator, from a
+   created song row in the Library, or from The Studio,
+   choose **Song**, pick the song, and check the title,
+   author, description, genre, and tags. The share fields
+   are the identity that ships.
+2. **Prepare submission** validates the definition in the
+   game, canonicalizes it, and prepares two GitHub links:
+   step 1 creates `songs/<slug>/song.json`, and step 2 adds
+   the listing entry to `index.json`, inside the songs list.
+   A definition too large to prefill rides the copy buttons
+   or the bundle download instead. The song file text is
+   canonical exactly, with no trailing newline; pasting it
+   through an editor that adds one fails validation plainly,
+   since the file hash names the definition itself.
+3. Submit both proposals, song file first. The checks run
+   `scripts/validate.py`, which validates every definition
+   and checks each song entry against its file.
+4. The moderator merges both, in order. The song is in The
+   Studio, ready to preview, install, chart, and generate
+   against.
+
+Sharing a chart on a created song carries the definition
+with it. When the same definition hash is already listed,
+the chart shares in the usual two proposals and its listing
+entry summarizes the listed song. When it is not listed,
+Prepare submission makes three proposals in merge order:
+1 the song definition file, 2 the chart file, 3 one listing
+edit carrying the song entry in the songs list and the
+chart entry in the charts list. The validator refuses a
+chart naming a definition with no listed song entry, so the
+pair always lands together.
 
 ## How to share a theme
 
@@ -143,6 +193,35 @@ Listing entry fields mirror the chart:
   fingerprint, start offset, format version, difficulty count,
   and `chartSha256` over the chart file's exact bytes.
 
+A chart on a created song carries `audio` as
+`"created:<definition hash>"`, `audioSha256: null`,
+`startOffsetSeconds: 0`, `songTitle` matching the definition
+title, BPM matching the definition, and a `song` summary
+(`id`, `title`, `author`, `definitionSha256`, `path`)
+mirroring the listed song entry. The definition must list
+beside the chart: a chart naming a hash with no song entry
+fails, and a song summary on a chart that does not play on a
+created song fails.
+
+Song entries live in the `songs` list beside `charts` and
+`themes`, with `type: "song"`. The entry mirrors the
+definition, so Discover can preview, search, and badge
+without downloading every definition:
+
+- `title`, `author`, `genre`, and `tags` match the
+  definition, with genre and tags present exactly when the
+  definition carries them.
+- `bpm`, `key`, and `scale` match the definition.
+  `durationSeconds` is the whole timeline, lead-in and tail
+  included. `trackCount`, `patternCount`, `sectionCount`,
+  `bars`, and `noteCount` count the definition, and
+  `formatVersion` matches it (1 or 2).
+- `path` is `songs/<id>/song.json`, `description` caps at
+  1000 characters, `submitted` is a date, and `songSha256`
+  is over the definition file's exact bytes. Known entry
+  fields only. Every song file needs an entry, and every
+  entry needs its file.
+
 Theme entries live in the `themes` list beside `charts`, with
 `type: "theme"`. The entry mirrors the theme file, so Discover can
 preview, search, and badge without downloading every theme:
@@ -173,10 +252,28 @@ hides, and removes like a local theme. A chart referencing a
 listed theme offers the same Install action in chart detail, and
 the reference resolves once the theme is installed.
 
+## How to install a shared created song
+
+Open **The Studio** in the game menu, browse **Discover**,
+and tap a song. Detail states BPM, key, scale, length,
+tracks, patterns, and sections, and Preview renders the
+definition in place. **Install** downloads the definition,
+checks it against the listing hash, validates it strictly,
+and stores it in the inventory and the Library as an
+ordinary created song: the picker, chart editor, and
+Generate carry it at exact BPM with zero offset. Hide,
+remove, update, and delisted states match charts and
+themes. An edited definition is a new hash version and
+installs beside the old, so charts keep the exact song they
+name.
+
 ## How to play a shared chart
 
 Open **The Studio** in the game menu and tap a chart. First Light
-charts play immediately. A chart for an uploaded song checks the
+charts play immediately. A chart on a created song states
+the missing definition plainly when it is not in the
+browser and offers **Install song**; after install the
+chart plays instantly, no audio file needed. A chart for an uploaded song checks the
 local song library for a song with that fingerprint: a match plays
 (the local copy must have the same start offset the chart was made
 with, or the game says so instead of playing out of time); no
@@ -185,17 +282,19 @@ the upload and checks it matches before playing.
 
 ## Repo layout
 
-- `index.json`: the listing the game reads, one entry per chart
-  and per theme.
+- `index.json`: the listing the game reads, one entry per chart,
+  per theme, and per created song.
 - `charts/<slug>/chart.json`: one chart file per folder.
 - `themes/<slug>/theme.json`: one theme file per folder.
+- `songs/<slug>/song.json`: one created song definition per
+  folder, canonical text exactly, no trailing newline.
 - `scripts/validate.py`: the validator the checks run. It mirrors
   the game's own validators, so a chart that passes here plays in
   the game and the listing entry describes it honestly. Running it
   locally before a submission takes one command:
   `python3 scripts/validate.py`.
 - `.github/workflows/validate.yml`: runs the validator on every
-  pull request that touches charts, themes, or the listing.
+  pull request that touches charts, themes, songs, or the listing.
 
 ## A note on the validator
 
@@ -204,9 +303,11 @@ repo cannot run them directly. `scripts/validate.py` is a
 self-contained Python mirror of their rules: chart format v1 and
 v2 and note rules (lanes, holds, overlaps, scaled caps,
 Taiko kinds and one-track rules),
-fingerprint form, genre and tags caps and normalization,
-embedded and shared theme definitions and bounds, theme reference
-form, and the listing mirrors for metadata, the theme summary,
-and theme entries. If the two
+fingerprint and created definition reference forms, genre and
+tags caps and normalization, embedded and shared theme
+definitions and bounds, theme reference form, created song
+definition shape, caps, and canonical text, and the listing
+mirrors for metadata, the theme summary, theme entries, song
+entries, and the chart song summary. If the two
 ever disagree, the game's validators are the authority, and the
 chart that fails in the game is the one that needs fixing.
