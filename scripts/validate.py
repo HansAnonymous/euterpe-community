@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Validate The Studio's charts, themes, and listing.
+"""Validate The Studio's charts, themes, songs, and listing.
 
 Self-contained (standard library only), mirroring the game's own
 validators (game/src/chart.rs and src/song.rs for charts,
-game/theme.js for theme definitions, game/song-meta.js for song
-metadata, game/studio-index.js for the listing summary shape) so
+game/theme.js for theme definitions, game/src/music.rs for
+created song definitions, game/song-meta.js for song metadata,
+game/studio-index.js for the listing summary shape) so
 a chart that passes here plays in the game and the listing entry
 describes the chart file honestly. The game validators live in
 the private game repo, so this repo cannot run them directly; if
@@ -13,8 +14,12 @@ the two ever disagree, the game's validators are the authority.
 Checks, per chart file (charts/<slug>/chart.json):
   - formatVersion is 1 or 2, title is non-empty, bpm is 30-400,
     durationSeconds is above 0 and at most 600.
-  - audio is "first-light" or "sha256:<64 lowercase hex>".
-    A First Light chart must be 120 BPM and at most 52 s long.
+  - audio is "first-light", "sha256:<64 lowercase hex>", or
+    "created:<64 lowercase hex>" naming a created song
+    definition by its canonical hash. A First Light chart
+    must be 120 BPM and at most 52 s long. A created song
+    chart lists beside its definition (see below), carries
+    start offset 0, and matches the definition BPM.
   - genre, when present, is a string that trims to 1-40
     characters. tags, when present, is a list of at most 8
     strings, each trimming to 1-24 characters; tags normalize
@@ -69,6 +74,28 @@ Checks, per theme file (themes/<slug>/theme.json):
     effect, character fields, semantic colors, conditional
     song rules, effects level, and all ten palette colors.
 
+Checks, per created song file (songs/<slug>/song.json):
+  - a strict Music Creator definition mirroring
+    game/src/music.rs: format version 1 or 2, known fields
+    only at every level, title 1-80 characters, author at
+    most 80, genre and tags under the metadata caps, BPM
+    30-400, key and scale from the format vocabularies,
+    swing 0 to 0.5, 1-12 tracks of known instruments with
+    knobs in range, version 1 patternBars and repeats with
+    content on the tracks, version 2 named patterns and
+    sections with content in the patterns and per-section
+    mutes, drum steps or melodic notes matching each
+    instrument, note step, degree, and length inside the
+    pattern, caps on notes, patterns, sections, bars, and
+    total length, and at least one note. Version fields of
+    the other version refuse instead of being ignored.
+  - the file text is the canonical definition text exactly,
+    with no trailing newline: normalized values in format
+    order, the same text the game hashes, exports, and
+    stores. The hash therefore names the definition itself,
+    and a chart naming "created:<hash>" resolves to the
+    installed definition in every browser.
+
 Checks, per index.json entry:
   - id is unique, path is charts/<slug>/chart.json and the file
     exists, chartSha256 is the SHA-256 of the file's bytes.
@@ -95,6 +122,23 @@ Checks, per index.json entry:
     summarizes as embedded. No song theme means no summary.
     Summary name and author cap at 128 characters; summary
     palette keys stay inside the preview set with hex colors.
+  - a created song chart entry carries audioSha256 null,
+    startOffsetSeconds 0, songTitle matching the definition
+    title, and a song summary (id, title, author,
+    definitionSha256, path) mirroring a listed song entry
+    whose songSha256 is the hash in the audio field. The
+    chart BPM equals the definition BPM and the chart runs
+    no longer than the definition. A chart naming a
+    definition the listing does not carry fails: installing
+    the chart and its song together is the point. A song
+    summary on any other chart fails.
+  - a song entry (in the songs list, type "song") mirrors
+    its definition: title, author, genre and tags present
+    exactly when the definition carries them, BPM, key,
+    scale, durationSeconds (lead-in and tail included),
+    track, pattern, section, bar, and note counts, format
+    version, and songSha256 over the file's bytes. Known
+    entry fields only.
   - a theme entry (in the themes list, type "theme") mirrors
     its theme file: id, name, title, author, layout, background
     effect and character fields with defaults filled the way
@@ -102,8 +146,8 @@ Checks, per index.json entry:
     preview palette, effects level present exactly when the
     file carries it, format version, and themeSha256 over the
     file's bytes. Known entry fields only.
-  - every chart and theme file has a listing entry, and every
-    entry has a file.
+  - every chart, theme, and song file has a listing entry,
+    and every entry has a file.
 
 Usage: python3 scripts/validate.py  (from the repo root)
 Exits 0 when everything passes, 1 with the problems listed.
@@ -225,6 +269,49 @@ CHARACTER_LABELS = {
     "motion": {"snappy": "Snappy", "soft": "Soft", "calm": "Calm"},
 }
 DESCRIPTION_MAX_LENGTH = 1000
+
+# A created song definition (phase 3 slice 3): vocabularies
+# and caps mirror game/src/music.rs. The definition is data,
+# never audio: installing it renders the song in the game.
+SONG_KEYS = (
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+)
+SONG_SCALES = {
+    "major": 7, "minor": 7, "dorian": 7, "pentatonic": 5,
+}
+DRUM_INSTRUMENTS = ("kick", "snare", "clap", "hat-closed", "hat-open")
+MELODIC_INSTRUMENTS = ("bass", "pluck", "pad", "keys")
+SONG_FIELDS = {
+    "formatVersion", "title", "author", "genre", "tags", "bpm",
+    "key", "scale", "swing", "patternBars", "repeats", "tracks",
+    "patterns", "sections",
+}
+SONG_TRACK_FIELDS = {
+    "instrument", "volume", "pan", "brightness", "decay",
+    "muted", "steps", "notes",
+}
+SONG_PATTERN_FIELDS = {"name", "bars", "tracks"}
+SONG_PATTERN_TRACK_FIELDS = {"steps", "notes"}
+SONG_SECTION_FIELDS = {"name", "pattern", "repeats", "mutedTracks"}
+SONG_NOTE_FIELDS = {"step", "degree", "length"}
+SONG_ENTRY_FIELDS = {
+    "type", "id", "title", "author", "description", "genre",
+    "tags", "bpm", "key", "scale", "durationSeconds",
+    "trackCount", "patternCount", "sectionCount", "bars",
+    "noteCount", "formatVersion", "path", "songSha256",
+    "submitted",
+}
+SONG_SUMMARY_FIELDS = {"id", "title", "author", "definitionSha256", "path"}
+MAX_TRACKS = 12
+MAX_NOTES_PER_TRACK = 512
+MAX_NOTES_TOTAL = 4096
+MAX_REPEATS = 64
+MAX_PATTERNS = 16
+MAX_SECTIONS = 32
+MAX_ARRANGEMENT_BARS = 1024
+MAX_NAME_CHARS = 40
+STEPS_PER_BAR = 16
+CREATED_SONG_TAIL_SECONDS = 2.0
 
 # Sentinel for a present field whose shape already failed, so
 # mirror comparisons skip it instead of cascading a second
@@ -958,8 +1045,11 @@ def check_chart(path, offset=0.0):
     elif isinstance(audio, str) and audio.startswith("sha256:"):
         if not SHA256_RE.match(audio[len("sha256:"):]):
             fail(f"{path}: audio {audio!r} is not a valid fingerprint: it must be \"sha256:\" plus 64 lowercase hex characters.")
+    elif isinstance(audio, str) and audio.startswith("created:"):
+        if not SHA256_RE.match(audio[len("created:"):]):
+            fail(f"{path}: audio {audio!r} is not a valid created song reference: it must be \"created:\" plus 64 lowercase hex characters, the hash of the canonical song definition.")
     else:
-        fail(f"{path}: audio is {audio!r}, but a shared chart must name its song by fingerprint (\"sha256:<hex>\") or \"first-light\".")
+        fail(f"{path}: audio is {audio!r}, but a shared chart must name its song by fingerprint (\"sha256:<hex>\"), by created song definition (\"created:<hex>\"), or \"first-light\".")
     # Song metadata and the song theme: optional fields with
     # absent defaults, checked for shape here and mirrored
     # against the listing entry in check_entry_mirrors. An
@@ -1122,6 +1212,658 @@ def theme_character_summary(theme):
     )
 
 
+# --- Created songs: definition validation and canonical text ---
+# Mirrors parse_created_song in game/src/music.rs. The game
+# validator returns the first problem; this mirror collects
+# the problems it can name plainly, and only a definition
+# with no problems earns a normalized form, facts, and a
+# canonical text to compare the file against.
+
+def is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def canonical_float(value):
+    """A float the way serde_json writes it in the canonical
+    definition: shortest round-trip form, integral values
+    keeping their decimal point, exponent without a leading
+    zero."""
+    text = repr(float(value))
+    if "e" in text or "E" in text:
+        mantissa, exponent = re.split("[eE]", text)
+        exponent = int(exponent)
+        if abs(float(value)) >= 1e-5:
+            # serde_json writes 0.00001 in decimal form and
+            # switches to scientific below that; Python repr
+            # switches one step earlier. Shift the shortest
+            # digits into decimal form to match.
+            sign = "-" if mantissa.startswith("-") else ""
+            digits = mantissa.lstrip("-").replace(".", "")
+            point = exponent + 1
+            if point <= 0:
+                text = f"{sign}0.{'0' * (-point)}{digits}"
+            elif point >= len(digits):
+                text = f"{sign}{digits}{'0' * (point - len(digits))}.0"
+            else:
+                text = f"{sign}{digits[:point]}.{digits[point:]}"
+            return text
+        sign = "-" if exponent < 0 else ""
+        text = f"{mantissa}e{sign}{abs(exponent)}"
+    return text
+
+
+def canonical_string(value):
+    """A string the way serde_json writes it: quotes,
+    backslash, and control characters escaped, everything
+    else raw UTF-8."""
+    out = ['"']
+    for ch in value:
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ord(ch) < 0x20:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def canonical_json_text(value, depth=0):
+    """Pretty JSON in serde_json to_string_pretty shape:
+    two-space indent, one entry per line, empty containers
+    inline. Dict order is the caller's canonical order."""
+    pad = "  " * depth
+    inner = "  " * (depth + 1)
+    if isinstance(value, dict):
+        if not value:
+            return "{}"
+        parts = [
+            f"{inner}{canonical_string(key)}: "
+            f"{canonical_json_text(item, depth + 1)}"
+            for key, item in value.items()
+        ]
+        return "{\n" + ",\n".join(parts) + f"\n{pad}" + "}"
+    if isinstance(value, list):
+        if not value:
+            return "[]"
+        parts = [
+            f"{inner}{canonical_json_text(item, depth + 1)}"
+            for item in value
+        ]
+        return "[\n" + ",\n".join(parts) + f"\n{pad}" + "]"
+    if isinstance(value, str):
+        return canonical_string(value)
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if value is None:
+        return "null"
+    if isinstance(value, float):
+        return canonical_float(value)
+    return str(value)
+
+
+def created_content_errors(label, instrument, content, bars, max_degree, scale):
+    """Problems with one track of note content, plus the
+    normalized content and its note count. Drum tracks carry
+    steps, melodic tracks carry notes, matching the
+    instrument; notes sort into canonical order."""
+    problems = []
+    steps_total = bars * STEPS_PER_BAR
+    if instrument in DRUM_INSTRUMENTS:
+        if "notes" in content:
+            problems.append(
+                f"{label} is a drum track ({instrument}), so it carries steps, not notes.")
+        steps = content.get("steps")
+        if steps is None:
+            if "notes" not in content:
+                problems.append(
+                    f"{label} is a drum track ({instrument}), so it needs steps.")
+            return problems, {}, 0
+        if not isinstance(steps, list) or not all(
+                isinstance(step, bool) for step in steps):
+            problems.append(f"{label} steps must be a list of true and false values.")
+            return problems, {}, 0
+        if len(steps) != steps_total:
+            problems.append(
+                f"{label} carries {len(steps)} steps, but a {bars} bar "
+                f"pattern carries {steps_total} steps.")
+            return problems, {}, 0
+        return problems, {"steps": list(steps)}, sum(1 for step in steps if step)
+    if "steps" in content:
+        problems.append(
+            f"{label} is a melodic track ({instrument}), so it carries notes, not steps.")
+    notes = content.get("notes")
+    if notes is None:
+        if "steps" not in content:
+            problems.append(
+                f"{label} is a melodic track ({instrument}), so it needs notes.")
+        return problems, {}, 0
+    if not isinstance(notes, list):
+        problems.append(f"{label} notes must be a list of note objects.")
+        return problems, {}, 0
+    if len(notes) > MAX_NOTES_PER_TRACK:
+        problems.append(
+            f"{label} carries {len(notes)} notes, over the "
+            f"{MAX_NOTES_PER_TRACK} note cap per track.")
+    normalized = []
+    for i, note in enumerate(notes):
+        if not isinstance(note, dict):
+            problems.append(f"{label} note {i} is not an object.")
+            continue
+        for field in note:
+            if field not in SONG_NOTE_FIELDS:
+                problems.append(f"{label} note {i}: {field} is not a known note field.")
+        step = note.get("step")
+        degree = note.get("degree")
+        length = note.get("length", 1)
+        if not is_int(step) or step < 0:
+            problems.append(f"{label} note {i} step is {short_repr(step)}, but steps are whole numbers from 0.")
+            continue
+        if not is_int(degree) or degree < 0:
+            problems.append(f"{label} note {i} degree is {short_repr(degree)}, but degrees are whole numbers from 0.")
+            continue
+        if not is_int(length):
+            problems.append(f"{label} note lengths run 1 to 64 steps.")
+            continue
+        normalized.append({"step": step, "degree": degree, "length": length})
+    normalized.sort(key=lambda note: (note["step"], note["degree"]))
+    previous = None
+    for note in normalized:
+        if note["step"] >= steps_total:
+            problems.append(
+                f"{label} has a note at step {note['step']}, past the "
+                f"{steps_total} step pattern.")
+        if note["degree"] > max_degree:
+            problems.append(
+                f"{label} has degree {note['degree']}, past the top of the "
+                f"{scale} scale grid ({max_degree}).")
+        if note["length"] == 0 or note["length"] > 64:
+            problems.append(f"{label} note lengths run 1 to 64 steps.")
+        elif note["step"] + note["length"] > steps_total:
+            problems.append(
+                f"{label} has a note running past the end of the pattern: "
+                "shorten it or move it earlier.")
+        if previous == (note["step"], note["degree"]):
+            problems.append(
+                f"{label} has two notes at step {note['step']} degree "
+                f"{note['degree']}: one note per cell.")
+        previous = (note["step"], note["degree"])
+    return problems, {"notes": normalized}, len(normalized)
+
+
+def created_song_definition(data):
+    """Validate a created song definition. Returns
+    (problems, normalized, facts): normalized is the
+    canonical-order definition and facts the listing mirrors,
+    both None when problems is non-empty."""
+    problems = []
+    if not isinstance(data, dict):
+        return ["the created song is not a JSON object."], None, None
+    for field in data:
+        if field not in SONG_FIELDS:
+            problems.append(f"{field} is not a known created song field.")
+    version = data.get("formatVersion")
+    if not is_int(version) or version not in (1, 2):
+        problems.append(
+            f"created song format version {short_repr(version)} is not "
+            "supported: this build reads versions 1 and 2.")
+        version = 1
+    title = data.get("title")
+    title = title.strip() if isinstance(title, str) else ""
+    if not title or len(title) > 80:
+        problems.append("the created song title must be 1 to 80 characters.")
+    author = data.get("author", "")
+    author = author.strip() if isinstance(author, str) else None
+    if author is None or len(author) > 80:
+        problems.append("the created song author must be 80 characters or fewer.")
+        author = ""
+    genre = None
+    if "genre" in data:
+        raw_genre = data["genre"]
+        if not isinstance(raw_genre, str) or len(raw_genre.strip()) > GENRE_MAX_LENGTH:
+            problems.append(
+                f"the created song genre must be {GENRE_MAX_LENGTH} characters or fewer.")
+        elif raw_genre.strip():
+            genre = raw_genre.strip()
+    tags = []
+    raw_tags = data.get("tags", [])
+    if not isinstance(raw_tags, list) or not all(
+            isinstance(tag, str) for tag in raw_tags):
+        problems.append("created song tags must be a list of strings.")
+    else:
+        for raw in raw_tags:
+            tag = raw.strip().lower()
+            if not tag or tag in tags:
+                continue
+            if len(tag) > TAG_MAX_LENGTH:
+                problems.append(
+                    f"created song tags must be {TAG_MAX_LENGTH} characters or fewer each.")
+                continue
+            tags.append(tag)
+        if len(tags) > TAGS_MAX_COUNT:
+            problems.append(f"a created song carries at most {TAGS_MAX_COUNT} tags.")
+    bpm = data.get("bpm")
+    if not is_number(bpm) or bpm < MIN_BPM or bpm > MAX_BPM:
+        problems.append(
+            f"the created song BPM is {short_repr(bpm)}, but BPM must be "
+            f"between {MIN_BPM:g} and {MAX_BPM:g}.")
+        bpm = None
+    key = data.get("key")
+    if key not in SONG_KEYS:
+        problems.append(
+            f"key {short_repr(key)} is not a key: keys run C, C#, D, and so on to B.")
+    scale = data.get("scale")
+    if scale not in SONG_SCALES:
+        problems.append(
+            f"scale {short_repr(scale)} is not a scale: scales are "
+            f"{', '.join(SONG_SCALES)}.")
+        scale = "minor"
+    swing = data.get("swing", 0)
+    if not is_number(swing) or swing < 0 or swing > 0.5:
+        problems.append("swing must be between 0 and 0.5 of a step.")
+        swing = 0
+    tracks = data.get("tracks")
+    if not isinstance(tracks, list) or not tracks or len(tracks) > MAX_TRACKS:
+        count = len(tracks) if isinstance(tracks, list) else 0
+        problems.append(
+            f"a created song carries 1 to {MAX_TRACKS} tracks; "
+            f"this one carries {count}.")
+        tracks = tracks if isinstance(tracks, list) else []
+    instruments = []
+    normalized_tracks = []
+    for index, track in enumerate(tracks):
+        label = f"track {index + 1}"
+        if not isinstance(track, dict):
+            problems.append(f"{label} is not an object.")
+            instruments.append(None)
+            normalized_tracks.append({})
+            continue
+        for field in track:
+            if field not in SONG_TRACK_FIELDS:
+                problems.append(f"{label}: {field} is not a known track field.")
+        instrument = track.get("instrument")
+        if instrument not in DRUM_INSTRUMENTS + MELODIC_INSTRUMENTS:
+            problems.append(
+                f"{label} names instrument {short_repr(instrument)}, which is "
+                "not an instrument: instruments are "
+                f"{', '.join(DRUM_INSTRUMENTS + MELODIC_INSTRUMENTS)}.")
+            instrument = None
+        instruments.append(instrument)
+        knobs = {}
+        for field, default, low, high in (
+                ("volume", 80, 0, 100), ("pan", 0, -50, 50),
+                ("brightness", 50, 0, 100), ("decay", 50, 0, 100)):
+            value = track.get(field, default)
+            if not is_int(value) or value < low or value > high:
+                if field == "pan":
+                    problems.append(f"{label} pan runs -50 to 50.")
+                else:
+                    problems.append(
+                        f"{label} volume, brightness, and decay run 0 to 100.")
+                value = default
+            knobs[field] = value
+        muted = track.get("muted", False)
+        if not isinstance(muted, bool):
+            problems.append(f"{label} muted must be true or false.")
+            muted = False
+        normalized = {"instrument": instrument, **knobs}
+        if muted:
+            normalized["muted"] = True
+        normalized_tracks.append(normalized)
+    max_degree = SONG_SCALES[scale] * 2
+    total_notes = 0
+    pattern_bars = None
+    repeats = None
+    patterns = None
+    sections = None
+    bars_total = 0
+    if version == 1:
+        if "patterns" in data or "sections" in data:
+            problems.append(
+                "format version 1 carries one pattern on its tracks, not "
+                "patterns or sections: version 2 carries the arrangement.")
+        pattern_bars = data.get("patternBars")
+        if not is_int(pattern_bars) or pattern_bars not in (1, 2, 4):
+            if pattern_bars is None:
+                problems.append(
+                    "format version 1 needs patternBars: the pattern length in bars.")
+            else:
+                problems.append(
+                    f"the pattern is {short_repr(pattern_bars)} bars, but a "
+                    "pattern is 1, 2, or 4 bars.")
+            pattern_bars = 2
+        repeats = data.get("repeats")
+        if not is_int(repeats) or repeats < 1 or repeats > MAX_REPEATS:
+            if repeats is None:
+                problems.append(
+                    "format version 1 needs repeats: how many times the pattern plays.")
+            else:
+                problems.append(
+                    f"the pattern repeats {short_repr(repeats)} times, but "
+                    f"repeats run 1 to {MAX_REPEATS}.")
+            repeats = 1
+        for index, track in enumerate(tracks):
+            if not isinstance(track, dict) or instruments[index] is None:
+                continue
+            found, content, count = created_content_errors(
+                f"track {index + 1}", instruments[index], track,
+                pattern_bars, max_degree, scale)
+            problems.extend(found)
+            normalized_tracks[index].update(content)
+            total_notes += count
+        bars_total = pattern_bars * repeats
+    else:
+        if "patternBars" in data or "repeats" in data:
+            problems.append(
+                "format version 2 sequences patterns as sections, so it "
+                "carries no patternBars or repeats.")
+        for index, track in enumerate(tracks):
+            if isinstance(track, dict) and ("steps" in track or "notes" in track):
+                problems.append(
+                    f"track {index + 1} carries steps or notes, but version 2 "
+                    "keeps note content in the patterns.")
+        raw_patterns = data.get("patterns")
+        if not isinstance(raw_patterns, list) or not raw_patterns \
+                or len(raw_patterns) > MAX_PATTERNS:
+            if raw_patterns is None:
+                problems.append(
+                    "format version 2 needs patterns: the named patterns "
+                    "the sections sequence.")
+            else:
+                count = len(raw_patterns) if isinstance(raw_patterns, list) else 0
+                problems.append(
+                    f"a created song carries 1 to {MAX_PATTERNS} patterns; "
+                    f"this one carries {count}.")
+            raw_patterns = raw_patterns if isinstance(raw_patterns, list) else []
+        patterns = []
+        names = []
+        for pattern_index, pattern in enumerate(raw_patterns):
+            if not isinstance(pattern, dict):
+                problems.append(f"pattern {pattern_index + 1} is not an object.")
+                patterns.append({"name": "", "bars": 2, "tracks": []})
+                continue
+            for field in pattern:
+                if field not in SONG_PATTERN_FIELDS:
+                    problems.append(
+                        f"pattern {pattern_index + 1}: {field} is not a known pattern field.")
+            name = pattern.get("name")
+            name = name.strip() if isinstance(name, str) else ""
+            if not name or len(name) > MAX_NAME_CHARS:
+                problems.append(
+                    f"pattern {pattern_index + 1} needs a name of 1 to "
+                    f"{MAX_NAME_CHARS} characters.")
+            folded = name.lower()
+            if folded and folded in names:
+                problems.append(
+                    f'two patterns are named "{name}": pattern names are '
+                    "unique, so sections name one pattern.")
+            names.append(folded)
+            bars = pattern.get("bars")
+            if not is_int(bars) or bars not in (1, 2, 4):
+                problems.append(
+                    f'pattern "{name}" is {short_repr(bars)} bars, but a '
+                    "pattern is 1, 2, or 4 bars.")
+                bars = 2
+            contents = pattern.get("tracks")
+            if not isinstance(contents, list) or len(contents) != len(tracks):
+                count = len(contents) if isinstance(contents, list) else 0
+                problems.append(
+                    f'pattern "{name}" carries {count} track entries, but the '
+                    f"song carries {len(tracks)} tracks: one entry per track, "
+                    "in track order.")
+                contents = contents if isinstance(contents, list) else []
+            normalized_contents = []
+            for track_index, content in enumerate(contents):
+                if track_index >= len(instruments) \
+                        or instruments[track_index] is None:
+                    normalized_contents.append({})
+                    continue
+                if not isinstance(content, dict):
+                    problems.append(
+                        f'pattern "{name}" track {track_index + 1} is not an object.')
+                    normalized_contents.append({})
+                    continue
+                for field in content:
+                    if field not in SONG_PATTERN_TRACK_FIELDS:
+                        problems.append(
+                            f'pattern "{name}" track {track_index + 1}: '
+                            f"{field} is not a known pattern track field.")
+                found, normalized_content, count = created_content_errors(
+                    f'pattern "{name}" track {track_index + 1}',
+                    instruments[track_index], content, bars,
+                    max_degree, scale)
+                problems.extend(found)
+                normalized_contents.append(normalized_content)
+                total_notes += count
+            patterns.append(
+                {"name": name, "bars": bars, "tracks": normalized_contents})
+        raw_sections = data.get("sections")
+        if not isinstance(raw_sections, list) or not raw_sections \
+                or len(raw_sections) > MAX_SECTIONS:
+            if raw_sections is None:
+                problems.append(
+                    "format version 2 needs sections: the arrangement in play order.")
+            else:
+                count = len(raw_sections) if isinstance(raw_sections, list) else 0
+                problems.append(
+                    f"a created song carries 1 to {MAX_SECTIONS} sections; "
+                    f"this one carries {count}.")
+            raw_sections = raw_sections if isinstance(raw_sections, list) else []
+        sections = []
+        for index, section in enumerate(raw_sections):
+            if not isinstance(section, dict):
+                problems.append(f"section {index + 1} is not an object.")
+                sections.append(
+                    {"name": "", "pattern": 0, "repeats": 1, "mutedTracks": []})
+                continue
+            for field in section:
+                if field not in SONG_SECTION_FIELDS:
+                    problems.append(
+                        f"section {index + 1}: {field} is not a known section field.")
+            name = section.get("name")
+            name = name.strip() if isinstance(name, str) else ""
+            if not name or len(name) > MAX_NAME_CHARS:
+                problems.append(
+                    f"section {index + 1} needs a name of 1 to "
+                    f"{MAX_NAME_CHARS} characters.")
+            pattern_index = section.get("pattern")
+            if not is_int(pattern_index) or pattern_index < 0 \
+                    or pattern_index >= len(patterns):
+                problems.append(
+                    f'section "{name}" plays pattern '
+                    f"{short_repr(pattern_index)}, but the song carries "
+                    f"{len(patterns)} patterns.")
+                pattern_index = 0
+            section_repeats = section.get("repeats")
+            if not is_int(section_repeats) or section_repeats < 1 \
+                    or section_repeats > MAX_REPEATS:
+                problems.append(
+                    f'section "{name}" repeats {short_repr(section_repeats)} '
+                    f"times, but repeats run 1 to {MAX_REPEATS}.")
+                section_repeats = 1
+            muted_tracks = section.get("mutedTracks", [])
+            if not isinstance(muted_tracks, list) or not all(
+                    is_int(muted) for muted in muted_tracks):
+                problems.append(
+                    f'section "{name}" mutedTracks must be a list of track numbers.')
+                muted_tracks = []
+            muted_tracks = sorted(set(muted_tracks))
+            for muted in muted_tracks:
+                if muted < 0 or muted >= len(tracks):
+                    problems.append(
+                        f'section "{name}" mutes track {muted + 1}, but the '
+                        f"song carries {len(tracks)} tracks.")
+            sections.append({
+                "name": name, "pattern": pattern_index,
+                "repeats": section_repeats, "mutedTracks": muted_tracks,
+            })
+            if patterns:
+                bars_total += patterns[pattern_index]["bars"] * section_repeats
+    if total_notes == 0 and not problems:
+        problems.append(
+            "the created song has no notes: place a step or a note before saving.")
+    if total_notes > MAX_NOTES_TOTAL:
+        problems.append(
+            f"the created song carries {total_notes} notes, over the "
+            f"{MAX_NOTES_TOTAL} note cap.")
+    if bars_total > MAX_ARRANGEMENT_BARS:
+        problems.append(
+            f"the arrangement is {bars_total} bars, over the "
+            f"{MAX_ARRANGEMENT_BARS} bar limit: fewer repeats or shorter "
+            "sections fit it.")
+    duration = None
+    if bpm is not None:
+        duration = LEAD_IN_SECONDS + (bars_total * 4) * 60.0 / bpm \
+            + CREATED_SONG_TAIL_SECONDS
+        if duration > MAX_SONG_DURATION_SECONDS:
+            problems.append(
+                f"the created song is {duration:g} seconds long, over the "
+                f"{MAX_SONG_DURATION_SECONDS:g} second limit: fewer repeats "
+                "or a faster BPM fits it.")
+    if problems:
+        return problems, None, None
+    # A trivial arrangement canonicalizes to version 1, the
+    # same collapse the game applies, so a simple loop keeps
+    # its slice 1 identity.
+    if version == 2 and len(patterns) == 1 and len(sections) == 1 \
+            and patterns[0]["name"] == "Pattern 1" \
+            and sections[0]["name"] == "Section 1" \
+            and sections[0]["pattern"] == 0 \
+            and not sections[0]["mutedTracks"]:
+        version = 1
+        pattern_bars = patterns[0]["bars"]
+        repeats = sections[0]["repeats"]
+        for track, content in zip(normalized_tracks, patterns[0]["tracks"]):
+            track.update(content)
+        patterns = None
+        sections = None
+    normalized = {"formatVersion": version, "title": title, "author": author}
+    if genre:
+        normalized["genre"] = genre
+    if tags:
+        normalized["tags"] = tags
+    normalized["bpm"] = float(bpm)
+    normalized["key"] = key
+    normalized["scale"] = scale
+    normalized["swing"] = float(swing)
+    if version == 1:
+        normalized["patternBars"] = pattern_bars
+        normalized["repeats"] = repeats
+    normalized["tracks"] = normalized_tracks
+    if version == 2:
+        normalized["patterns"] = patterns
+        normalized["sections"] = [
+            {field: value for field, value in section.items()
+             if field != "mutedTracks" or value}
+            for section in sections
+        ]
+    facts = {
+        "title": title, "author": author, "genre": genre, "tags": tags,
+        "bpm": bpm, "key": key, "scale": scale,
+        "durationSeconds": duration, "trackCount": len(tracks),
+        "patternCount": len(patterns) if patterns else 1,
+        "sectionCount": len(sections) if sections else 1,
+        "bars": bars_total, "noteCount": total_notes,
+        "formatVersion": version,
+    }
+    return [], normalized, facts
+
+
+def check_song(path):
+    """Validate one created song file. Returns (data, facts)
+    or (None, None). The file text must be the canonical
+    definition text exactly, no trailing newline, so the
+    file hash is the definition identity a chart names."""
+    data = load_json(path)
+    if data is None:
+        return None, None
+    problems, normalized, facts = created_song_definition(data)
+    for problem in problems:
+        fail(f"{path}: {problem}")
+    if problems:
+        return data, None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        fail(f"{path}: could not be read as UTF-8 text: {e}")
+        return data, None
+    if text != canonical_json_text(normalized):
+        fail(
+            f"{path}: the song file is not the canonical definition text. "
+            "The share flow writes the canonical text exactly, with no "
+            "trailing newline, so the file hash names the definition "
+            "itself; re-share the song or paste the canonical export.")
+        return data, None
+    return data, facts
+
+
+def check_song_entry(entry, facts, eid):
+    """A song listing entry mirrors its definition, so
+    Discover can render facts and search without downloading
+    every definition and never claims a song the file does
+    not carry."""
+    where = f"index.json: song entry {eid!r}"
+    for field in entry:
+        if field not in SONG_ENTRY_FIELDS:
+            fail(f"{where}: {field} is not a known song entry field.")
+    if entry.get("type") != "song":
+        fail(f"{where}: type is {short_repr(entry.get('type'))}, but a song entry carries type \"song\".")
+    if "description" in entry:
+        description = entry["description"]
+        if not isinstance(description, str) \
+                or len(description.strip()) > DESCRIPTION_MAX_LENGTH:
+            fail(f"{where}: description must be a string of at most {DESCRIPTION_MAX_LENGTH} characters.")
+    submitted = entry.get("submitted")
+    if submitted is not None and (
+        not isinstance(submitted, str)
+        or not re.match(r"^\d{4}-\d{2}-\d{2}$", submitted)
+    ):
+        fail(f"{where}: submitted is {short_repr(submitted)}, but it is a date like \"2026-12-23\".")
+    if facts is None:
+        return
+    for field in ("title", "author", "bpm", "key", "scale",
+                  "trackCount", "patternCount", "sectionCount",
+                  "bars", "noteCount", "formatVersion"):
+        if entry.get(field) != facts[field]:
+            fail(
+                f"{where} says {field} is {short_repr(entry.get(field))}, "
+                f"but the song definition says {short_repr(facts[field])}; "
+                f"the listing {field} mirrors the definition.")
+    duration = entry.get("durationSeconds")
+    if not is_number(duration) \
+            or abs(duration - facts["durationSeconds"]) > 1e-9:
+        fail(
+            f"{where} says durationSeconds is {short_repr(duration)}, but "
+            f"the song definition runs {facts['durationSeconds']} seconds "
+            "with lead-in and tail; the listing duration mirrors the "
+            "definition.")
+    entry_genre = normalized_genre(entry)
+    if entry_genre is not INVALID and entry_genre != facts["genre"]:
+        fail(
+            f"{where} says genre is {display_value(entry_genre)}, but the "
+            f"song definition says {display_value(facts['genre'])}; the "
+            "listing genre mirrors the definition, or both leave it out.")
+    entry_tags = normalized_tags(entry)
+    if entry_tags is not INVALID and entry_tags != facts["tags"]:
+        fail(
+            f"{where} says tags are {short_repr(entry_tags)}, but the song "
+            f"definition says {short_repr(facts['tags'])}; the listing "
+            "tags mirror the definition, or both leave them out.")
+
 def check_theme(path):
     """Validate one theme file. Returns the parsed file or None."""
     data = load_json(path)
@@ -1213,16 +1955,54 @@ def main():
     index = load_json(index_path)
     chart_files = sorted((ROOT / "charts").glob("*/chart.json")) if (ROOT / "charts").is_dir() else []
     theme_files = sorted((ROOT / "themes").glob("*/theme.json")) if (ROOT / "themes").is_dir() else []
-    if not chart_files and not theme_files:
-        fail("no chart files found under charts/ and no theme files under themes/.")
+    song_files = sorted((ROOT / "songs").glob("*/song.json")) if (ROOT / "songs").is_dir() else []
+    if not chart_files and not theme_files and not song_files:
+        fail("no chart files found under charts/, no theme files under themes/, and no song files under songs/.")
     listed_paths = set()
     listed_theme_paths = set()
+    listed_song_paths = set()
+    # Listed created songs by definition hash, for the chart
+    # cross-check: a created song chart lists beside its
+    # definition, so a player installs both and plays.
+    listed_songs_by_hash = {}
     if index is not None:
         if not isinstance(index, dict):
             fail("index.json: the listing is not a JSON object.")
         elif not isinstance(index.get("charts"), list):
             fail("index.json: the listing has no charts list.")
         else:
+            songs = index.get("songs", [])
+            if not isinstance(songs, list):
+                fail("index.json: the listing songs list is not a list.")
+                songs = []
+            seen_song_ids = set()
+            for entry in songs:
+                if not isinstance(entry, dict):
+                    fail("index.json: a song entry is not an object.")
+                    continue
+                eid = entry.get("id")
+                if not isinstance(eid, str) or not eid:
+                    fail("index.json: a song entry has no id.")
+                    continue
+                if eid in seen_song_ids:
+                    fail(f"index.json: two song entries have the id {eid!r}.")
+                seen_song_ids.add(eid)
+                path = entry.get("path")
+                if path != f"songs/{eid}/song.json":
+                    fail(f"index.json: song entry {eid!r} has path {short_repr(path)}, but it must be songs/{eid}/song.json.")
+                    continue
+                listed_song_paths.add(path)
+                song_path = ROOT / path
+                if not song_path.is_file():
+                    fail(f"index.json: song entry {eid!r} points at {path}, but that file does not exist.")
+                    continue
+                _song, facts = check_song(song_path)
+                want_hash = sha256_file(song_path)
+                if entry.get("songSha256") != want_hash:
+                    fail(f"index.json: song entry {eid!r} says songSha256 is {entry.get('songSha256')!r}, but {path} hashes to {want_hash}.")
+                check_song_entry(entry, facts, eid)
+                if isinstance(entry.get("songSha256"), str):
+                    listed_songs_by_hash[entry["songSha256"]] = (entry, facts)
             seen_ids = set()
             for entry in index["charts"]:
                 if not isinstance(entry, dict):
@@ -1273,6 +2053,44 @@ def main():
                 elif isinstance(audio, str) and audio.startswith("sha256:"):
                     if entry.get("audioSha256") != audio[len("sha256:"):]:
                         fail(f"index.json: entry {eid!r} says audioSha256 is {entry.get('audioSha256')!r}, but its audio field names {audio!r}.")
+                if isinstance(audio, str) and audio.startswith("created:"):
+                    definition_hash = audio[len("created:"):]
+                    if entry.get("audioSha256") is not None:
+                        fail(f"index.json: entry {eid!r} is a created song chart, so audioSha256 must be null: the definition hash names the song.")
+                    if (entry.get("startOffsetSeconds") or 0) != 0:
+                        fail(f"index.json: entry {eid!r} says startOffsetSeconds is {entry.get('startOffsetSeconds')!r}, but a created song chart carries offset 0: the definition is the tempo map.")
+                    listed = listed_songs_by_hash.get(definition_hash)
+                    if listed is None:
+                        fail(f"index.json: entry {eid!r} plays on the created song {audio!r}, but the listing carries no song entry with that definition hash; the definition lists beside the chart, so a player installs both and plays.")
+                    else:
+                        song_entry, song_facts = listed
+                        summary = entry.get("song")
+                        if not isinstance(summary, dict):
+                            fail(f"index.json: entry {eid!r} has no song summary, but a created song chart entry mirrors its listed definition as a summary (id, title, author, definitionSha256, path).")
+                        else:
+                            for field in summary:
+                                if field not in SONG_SUMMARY_FIELDS:
+                                    fail(f"index.json: entry {eid!r}: song summary field {field} is not a known summary field.")
+                            want_summary = {
+                                "id": song_entry.get("id"),
+                                "title": song_entry.get("title"),
+                                "author": song_entry.get("author") or "",
+                                "definitionSha256": definition_hash,
+                                "path": song_entry.get("path"),
+                            }
+                            for field, want in want_summary.items():
+                                if summary.get(field) != want:
+                                    fail(f"index.json: entry {eid!r} says song summary {field} is {short_repr(summary.get(field))}, but the listed song entry says {short_repr(want)}; the summary mirrors the listed definition.")
+                        if entry.get("songTitle") != song_entry.get("title"):
+                            fail(f"index.json: entry {eid!r} says songTitle is {short_repr(entry.get('songTitle'))}, but the listed song is titled {short_repr(song_entry.get('title'))}.")
+                        if song_facts is not None:
+                            if entry.get("bpm") != song_facts["bpm"]:
+                                fail(f"index.json: entry {eid!r} says bpm is {entry.get('bpm')!r}, but the song definition runs at {song_facts['bpm']!r} BPM; a created song chart matches its definition exactly.")
+                            chart_duration = entry.get("durationSeconds")
+                            if is_number(chart_duration) and chart_duration > song_facts["durationSeconds"] + 1e-9:
+                                fail(f"index.json: entry {eid!r} runs {chart_duration!r} seconds, longer than its created song at {song_facts['durationSeconds']} seconds.")
+                elif "song" in entry:
+                    fail(f"index.json: entry {eid!r} carries a song summary, but its audio is not a created song definition; the summary rides created song charts only.")
                 # Genre, tags, and the theme summary mirror the
                 # chart file in normalized form.
                 check_entry_mirrors(entry, chart, eid)
@@ -1325,12 +2143,18 @@ def main():
             if index is not None and isinstance(index, dict) and isinstance(index.get("charts"), list):
                 fail(f"{rel}: the theme file has no entry in index.json.")
             check_theme(path)
+    for path in song_files:
+        rel = str(path.relative_to(ROOT))
+        if rel not in listed_song_paths:
+            if index is not None and isinstance(index, dict) and isinstance(index.get("charts"), list):
+                fail(f"{rel}: the song file has no entry in index.json.")
+            check_song(path)
     if errors:
         print(f"{len(errors)} problem(s):")
         for e in errors:
             print(f"  - {e}")
         return 1
-    print(f"OK: {len(chart_files)} chart(s), {len(theme_files)} theme(s), and the listing validate.")
+    print(f"OK: {len(chart_files)} chart(s), {len(theme_files)} theme(s), {len(song_files)} song(s), and the listing validate.")
     return 0
 
 
