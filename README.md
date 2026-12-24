@@ -324,3 +324,17 @@ data only: judgement windows, scoring, lives, elimination,
 cut line, win condition, capacity, ghost tap, and combo
 behavior, all bounded. The validator checks the definition,
 the canonical text, the hash, and the listing mirrors.
+
+## Chart format v3
+
+The validator accepts format v3 charts: sections with
+phases and title cards, captions, tempo points, and
+scroll points, with the same bounds the game enforces.
+Note, section, and caption times read the tempo map.
+Tempo changes refuse on uploaded audio fingerprints and
+work on First Light and created songs. A listing entry
+may carry `calculated` and `calculatorVersion` mirrors
+for the hardest difficulty; the validator recomputes
+them from the chart file. Style definitions still live
+under `engines/` with listing type `engine`. That path
+is internal and stable.
