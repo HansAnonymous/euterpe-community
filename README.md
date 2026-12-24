@@ -136,7 +136,16 @@ BPM, duration, audio, difficulties):
   `kind` `"don"` or `"ka"` instead of a lane, with no holds,
   no two notes at one beat, no `lanes` field, and a cap of
   2000 notes per difficulty. Wrong-mode fields fail plainly
-  both ways. A v1 chart is standard mode, 4 lanes, all taps,
+  both ways. Panels is format v3: a difficulty carries
+  `playfield: "panels"`, `panelSet` four, five, or nine, and
+  `direction` up or down. Notes are `panel-tap`, `panel-hold`,
+  `avoid`, and two-panel `jump`. An avoid note under a hold on
+  the same panel fails. The listing mirrors `playfield`,
+  `panelSet`, `direction`, `avoidCount`, and `jumpCount`.
+  Style format v2 adds `playfields`, `panelSet`, `hud`,
+  `fail`, `sectionFloorPct`, `progression`, and `gradeBy`;
+  the listing mirrors `playfields` and `panelSet`.
+  A v1 chart is standard mode, 4 lanes, all taps,
   and v2 fields in a v1 file fail validation plainly. Pulse
   fails until its slice lands.
 
