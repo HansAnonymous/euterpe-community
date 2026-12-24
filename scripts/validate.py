@@ -12,7 +12,7 @@ the private game repo, so this repo cannot run them directly; if
 the two ever disagree, the game's validators are the authority.
 
 Checks, per chart file (charts/<slug>/chart.json):
-  - formatVersion is 1 or 2, title is non-empty, bpm is 30-400,
+  - formatVersion is 1, 2, or 3, title is non-empty, bpm is 30-400,
     durationSeconds is above 0 and at most 600.
   - audio is "first-light", "sha256:<64 lowercase hex>", or
     "created:<64 lowercase hex>" naming a created song
@@ -889,7 +889,7 @@ def check_entry_mirrors(entry, chart, eid):
         for n in (d.get("notes") or [])
         if isinstance(n, dict) and n.get("kind") == "ka"
     )
-    if chart.get("formatVersion") == 2:
+    if chart.get("formatVersion") in (2, 3):
         if entry.get("mode") != chart_mode:
             fail(f"{where} says mode is {short_repr(entry.get('mode'))}, but the chart file says {short_repr(chart_mode)}; the listing mode mirrors the chart mode.")
         if entry.get("lanes") != chart_lanes:
@@ -903,6 +903,17 @@ def check_entry_mirrors(entry, chart, eid):
                 fail(f"{where} says kaCount is {short_repr(entry.get('kaCount'))}, but the chart file has {chart_ka} ka note(s); the listing kaCount mirrors the chart ka notes.")
         elif "donCount" in entry or "kaCount" in entry:
             fail(f"{where} carries donCount or kaCount, but a standard chart has no don or ka notes; those mirrors ride Taiko entries only.")
+        if "calculated" in entry:
+            bpm = chart.get("bpm")
+            duration = chart.get("durationSeconds")
+            if is_number(bpm) and is_number(duration):
+                expected = max(
+                    calculated_difficulty(d, bpm, duration)
+                    for d in difficulties if isinstance(d, dict))
+                if entry.get("calculated") != expected:
+                    fail(f"{where} says calculated is {short_repr(entry.get('calculated'))}, but the chart file calculates {expected}; the listing calculated mirrors the hardest difficulty.")
+                if entry.get("calculatorVersion") != CALCULATOR_VERSION:
+                    fail(f"{where} says calculatorVersion is {short_repr(entry.get('calculatorVersion'))}, but this repo calculates version {CALCULATOR_VERSION}.")
     else:
         if "mode" in entry and entry.get("mode") != "standard":
             fail(f"{where} says mode is {short_repr(entry.get('mode'))}, but a v1 chart is standard mode.")
@@ -954,7 +965,7 @@ def check_generated(data, path, version, mode, taiko, bpm, duration, offset):
         return
     generated = data["generated"]
     where = f"{path}: generated"
-    if version != 2:
+    if version < 2:
         fail(f"{where} is a format v2 field: set formatVersion to 2, or leave generated out.")
     if not isinstance(generated, dict):
         fail(f"{where} must be an object recording the seed and parameters.")
@@ -1013,6 +1024,300 @@ def check_generated(data, path, version, mode, taiko, bpm, duration, offset):
                 break
 
 
+# Tier 2 slice 1 chart fields: sections, captions, tempo
+# points, scroll points. Bounds and wording mirror
+# game/src/chart.rs validate_v3_fields.
+V3_FIELDS = ("sections", "captions", "tempo", "scroll")
+MAX_CHART_SECTIONS = 64
+SECTION_NAME_MAX = 60
+MAX_CAPTIONS = 256
+CAPTION_MAX = 120
+MAX_TEMPO_POINTS = 128
+MAX_SCROLL_POINTS = 256
+MAX_RAMP_BEATS = 64
+MIN_SCROLL_RATE = 0.25
+MAX_SCROLL_RATE = 4.0
+CALCULATOR_VERSION = 1
+
+
+def tempo_pieces(base_bpm, points):
+    """Linear BPM pieces (start, end, start_bpm, end_bpm),
+    mirroring game/src/timing.rs. A ramp spreads from the
+    previous value starting at the point beat."""
+    pieces = []
+    prev_value = base_bpm
+    prev_beat = 0.0
+    for point in points or []:
+        beat = point.get("beat", 0)
+        value = point.get("bpm", base_bpm)
+        ramp = point.get("rampBeats", 0) or 0
+        if beat > prev_beat:
+            pieces.append((prev_beat, beat, prev_value, prev_value))
+        if ramp > 0:
+            pieces.append((beat, beat + ramp, prev_value, value))
+            prev_beat = beat + ramp
+        else:
+            prev_beat = beat
+        prev_value = value
+    pieces.append((prev_beat, prev_beat, prev_value, prev_value))
+    return pieces
+
+
+def tempo_beat_seconds(base_bpm, points, beat):
+    """Music seconds at a beat under the tempo map."""
+    import math
+    total = 0.0
+    for start, end, va, vb in tempo_pieces(base_bpm, points):
+        if beat <= start:
+            break
+        upto = min(beat, end) if end > start else beat
+        if upto <= start:
+            continue
+        if end == start:
+            total += 60.0 * (upto - start) / va
+            break
+        frac = (upto - start) / (end - start)
+        v_upto = va + (vb - va) * frac
+        if abs(vb - va) < 1e-12:
+            total += 60.0 * (upto - start) / va
+        else:
+            total += 60.0 * (upto - start) / (v_upto - va) * math.log(v_upto / va) \
+                if abs(v_upto - va) > 1e-12 else 60.0 * (upto - start) / va
+        if beat <= end:
+            break
+    else:
+        pass
+    # Past the last piece the final value holds.
+    pieces = tempo_pieces(base_bpm, points)
+    last_end = max(end for _, end, _, _ in pieces)
+    if beat > last_end:
+        # total already integrated to last_end through the
+        # zero-length tail piece handling above only when a
+        # piece covered it; recompute tail plainly.
+        covered = 0.0
+        for start, end, va, vb in pieces:
+            if end <= start:
+                continue
+            upto = min(beat, end)
+            if upto <= start:
+                continue
+            frac = (upto - start) / (end - start)
+            v_upto = va + (vb - va) * frac
+            if abs(v_upto - va) < 1e-12:
+                covered += 60.0 * (upto - start) / va
+            else:
+                covered += 60.0 * (upto - start) / (v_upto - va) * math.log(v_upto / va)
+        final = pieces[-1][2]
+        return covered + 60.0 * (beat - last_end) / final
+    return total
+
+
+def calculated_difficulty(difficulty, bpm, duration):
+    """Mirror of game/src/analysis.rs calculator v1."""
+    import math
+    notes = [n for n in (difficulty.get("notes") or []) if isinstance(n, dict)]
+    if not notes:
+        return 1.0
+    points = difficulty.get("tempo") or []
+    times = sorted(
+        tempo_beat_seconds(bpm, points, n.get("beat", 0)) for n in notes)
+    peak = 0
+    j = 0
+    for i, t in enumerate(times):
+        while times[j] < t - 4.0:
+            j += 1
+        peak = max(peak, i - j + 1)
+    peak_density = peak / 4.0
+    average_density = len(notes) / max(1.0, duration - 4.0)
+    beats = {}
+    for n in notes:
+        beats.setdefault(n.get("beat", 0), []).append(n)
+    chord_notes = sum(len(v) for v in beats.values() if len(v) >= 2)
+    chord_ratio = chord_notes / len(notes)
+    by_lane = {}
+    for n in notes:
+        lane = n.get("lane", 0 if n.get("kind") == "don" else 1)
+        by_lane.setdefault(lane, []).append(n.get("beat", 0))
+    jacks = 0
+    for lane_beats in by_lane.values():
+        lane_beats.sort()
+        for a, b in zip(lane_beats, lane_beats[1:]):
+            if 0 < b - a <= 0.5:
+                jacks += 1
+    jack_ratio = jacks / len(notes)
+    hold_beats = sum(
+        n.get("durationBeats", 0) for n in notes if n.get("type") == "hold")
+    hold_ratio = min(1.0, hold_beats / 32.0)
+    distinct = sorted(beats)
+    streams = 0
+    run = 1
+    for a, b in zip(distinct, distinct[1:]):
+        if b - a <= 0.5:
+            run += 1
+        else:
+            if run >= 8:
+                streams += 1
+            run = 1
+    if run >= 8:
+        streams += 1
+    rates = [p.get("rate", 1) for p in (difficulty.get("scroll") or [])]
+    sv_span = max(0.0, math.log2(max(rates) / min(rates))) if rates else 0.0
+    bpms = [p.get("bpm", bpm) for p in points]
+    tempo_span = max(0.0, math.log2(max(bpms) / min(bpms))) if bpms else 0.0
+    value = (
+        1.0 + 0.5 * peak_density + 0.35 * average_density
+        + 1.5 * chord_ratio + 1.2 * jack_ratio + 0.8 * hold_ratio
+        + 0.3 * min(5, streams) + 0.8 * min(2.0, sv_span)
+        + 0.7 * min(2.0, tempo_span))
+    value = min(20.0, max(1.0, value))
+    return round(value * 10) / 10
+
+
+def check_v3_fields(data, difficulty, path, version, bpm, duration, offset):
+    """Validate sections, captions, tempo, scroll of one
+    difficulty. Returns (tempo_points, sections)."""
+    did = difficulty.get("id")
+    where = f"{path}: difficulty {did!r}"
+    present = [f for f in V3_FIELDS if difficulty.get(f)]
+    if present and version < 3:
+        fail(f"{where} carries {present[0]}, a format v3 field: set formatVersion to 3, or leave it out.")
+    sections = difficulty.get("sections") or []
+    captions = difficulty.get("captions") or []
+    tempo = difficulty.get("tempo") or []
+    scroll = difficulty.get("scroll") or []
+    for field, value in (("sections", sections), ("captions", captions),
+                         ("tempo", tempo), ("scroll", scroll)):
+        if not isinstance(value, list):
+            fail(f"{where} {field} is not a list.")
+            return [], []
+    audio = data.get("audio")
+    synthesized = audio == "first-light" or (
+        isinstance(audio, str) and audio.startswith("created:"))
+    # Tempo first: section and caption ends read its map.
+    if len(tempo) > MAX_TEMPO_POINTS:
+        fail(f"{where} has {len(tempo)} tempo points, over the cap of {MAX_TEMPO_POINTS}.")
+    prev_beat = None
+    prev_ramp_end = 0.0
+    for i, point in enumerate(tempo):
+        if not isinstance(point, dict):
+            fail(f"{where} tempo point {i} is not an object.")
+            continue
+        beat, point_bpm = point.get("beat"), point.get("bpm")
+        ramp = point.get("rampBeats", 0) or 0
+        if not is_number(beat) or beat < 0:
+            fail(f"{where} tempo point {i} has beat {beat!r}, but beats are 0 or above.")
+            continue
+        if not is_number(point_bpm) or point_bpm < MIN_BPM or point_bpm > MAX_BPM:
+            fail(f"{where} tempo point {i} has bpm {point_bpm!r}, but BPM must be between {MIN_BPM} and {MAX_BPM}.")
+        if not is_number(ramp) or ramp < 0 or ramp > MAX_RAMP_BEATS:
+            fail(f"{where} tempo point {i} has rampBeats {ramp!r}, but ramps run 0 to {MAX_RAMP_BEATS} beats.")
+        if i == 0 and (beat != 0 or point_bpm != bpm or ramp):
+            fail(f"{where} first tempo point must sit at beat 0 at the chart BPM {bpm} with no ramp.")
+        if prev_beat is not None and beat <= prev_beat:
+            fail(f"{where} tempo points must rise in beat; point {i} does not.")
+        if beat < prev_ramp_end:
+            fail(f"{where} tempo point {i} starts inside the previous ramp.")
+        prev_beat = beat
+        prev_ramp_end = beat + (ramp if is_number(ramp) else 0)
+    if any(is_number(p.get("bpm")) and p.get("bpm") != bpm
+           for p in tempo if isinstance(p, dict)) and not synthesized:
+        fail(f"{where} changes tempo, but uploaded audio cannot change tempo. Tempo points work on First Light and created songs; scroll velocity carries speed effects on recordings.")
+    if len(scroll) > MAX_SCROLL_POINTS:
+        fail(f"{where} has {len(scroll)} scroll points, over the cap of {MAX_SCROLL_POINTS}.")
+    prev_beat = None
+    prev_ramp_end = 0.0
+    for i, point in enumerate(scroll):
+        if not isinstance(point, dict):
+            fail(f"{where} scroll point {i} is not an object.")
+            continue
+        beat, rate = point.get("beat"), point.get("rate")
+        ramp = point.get("rampBeats", 0) or 0
+        if not is_number(beat) or beat < 0:
+            fail(f"{where} scroll point {i} has beat {beat!r}, but beats are 0 or above.")
+            continue
+        if not is_number(rate) or rate < MIN_SCROLL_RATE or rate > MAX_SCROLL_RATE:
+            fail(f"{where} scroll point {i} has rate {rate!r}, but scroll rate runs {MIN_SCROLL_RATE} to {MAX_SCROLL_RATE}.")
+        if not is_number(ramp) or ramp < 0 or ramp > MAX_RAMP_BEATS:
+            fail(f"{where} scroll point {i} has rampBeats {ramp!r}, but ramps run 0 to {MAX_RAMP_BEATS} beats.")
+        if prev_beat is not None and beat <= prev_beat:
+            fail(f"{where} scroll points must rise in beat; point {i} does not.")
+        if beat < prev_ramp_end:
+            fail(f"{where} scroll point {i} starts inside the previous ramp.")
+        prev_beat = beat
+        prev_ramp_end = beat + (ramp if is_number(ramp) else 0)
+
+    def beat_time(beat):
+        return LEAD_IN_SECONDS + offset + tempo_beat_seconds(bpm, tempo, beat)
+
+    if len(sections) > MAX_CHART_SECTIONS:
+        fail(f"{where} has {len(sections)} sections, over the cap of {MAX_CHART_SECTIONS}.")
+    ids = set()
+    prev_end = None
+    for i, section in enumerate(sections):
+        if not isinstance(section, dict):
+            fail(f"{where} section {i} is not an object.")
+            continue
+        sid = section.get("id")
+        if not isinstance(sid, str) or not SLUG_RE.match(sid):
+            fail(f"{where} section {i} id {sid!r} is not a slug (lowercase letters, digits and hyphens).")
+        elif sid in ids:
+            fail(f"{where} has two sections with id {sid!r}.")
+        ids.add(sid)
+        name = section.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name) > SECTION_NAME_MAX \
+                or any(ord(c) < 32 for c in name):
+            fail(f"{where} section {sid!r} name must be 1 to {SECTION_NAME_MAX} characters with no control characters.")
+        start, end = section.get("startBeat"), section.get("endBeat")
+        if not is_number(start) or not is_number(end) or start < 0 or end <= start:
+            fail(f"{where} section {sid!r} must run from a start beat to a later end beat.")
+            continue
+        if prev_end is not None and start < prev_end:
+            fail(f"{where} sections overlap or run out of order at {sid!r}.")
+        prev_end = end
+        phase = section.get("phase", "play")
+        if phase not in ("play", "watch", "do", "rest"):
+            fail(f"{where} section {sid!r} phase is {phase!r}, but phases are play, watch, do, and rest.")
+        card = section.get("card", "none")
+        if card not in ("none", "banner", "full"):
+            fail(f"{where} section {sid!r} card is {card!r}, but cards are none, banner, and full.")
+        if card == "full" and phase not in ("rest", "watch"):
+            fail(f"{where} section {sid!r} has a full title card, but full cards sit on rest or watch sections.")
+        if duration is not None and bpm is not None and beat_time(end) > duration + 1e-9:
+            fail(f"{where} section {sid!r} ends past the chart length.")
+    pair_ids = {}
+    for section in sections:
+        if isinstance(section, dict) and section.get("pairId"):
+            pair_ids.setdefault(section["pairId"], []).append(section)
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        pair = section.get("pairId")
+        if pair and section.get("phase", "play") in ("watch", "do"):
+            others = [s for s in pair_ids.get(pair, []) if s is not section]
+            want = "do" if section.get("phase") == "watch" else "watch"
+            if not any(s.get("phase", "play") == want for s in others):
+                fail(f"{where} section {section.get('id')!r} pairs by {pair!r} but no {want} section shares it.")
+    if len(captions) > MAX_CAPTIONS:
+        fail(f"{where} has {len(captions)} captions, over the cap of {MAX_CAPTIONS}.")
+    for i, caption in enumerate(captions):
+        if not isinstance(caption, dict):
+            fail(f"{where} caption {i} is not an object.")
+            continue
+        text = caption.get("text")
+        if not isinstance(text, str) or not text or len(text) > CAPTION_MAX \
+                or any(ord(c) < 32 for c in text):
+            fail(f"{where} caption {i} text must be 1 to {CAPTION_MAX} characters with no control characters.")
+        start, end = caption.get("startBeat"), caption.get("endBeat")
+        if not is_number(start) or not is_number(end) or start < 0 or end <= start:
+            fail(f"{where} caption {i} must run from a start beat to a later end beat.")
+            continue
+        if caption.get("place", "below") not in ("below", "above", "center"):
+            fail(f"{where} caption {i} place is {caption.get('place')!r}, but places are below, above, and center.")
+        if duration is not None and bpm is not None and beat_time(end) > duration + 1e-9:
+            fail(f"{where} caption {i} ends past the chart length.")
+    return tempo, sections
+
+
 def check_chart(path, offset=0.0):
     """Validate one chart file. Returns the parsed file or None."""
     data = load_json(path)
@@ -1025,8 +1330,8 @@ def check_chart(path, offset=0.0):
     if not isinstance(title, str) or not title.strip():
         fail(f"{path}: the chart has no title.")
     version = data.get("formatVersion")
-    if version not in (1, 2) or isinstance(version, bool):
-        fail(f"{path}: formatVersion is {version!r}, but this repo reads versions 1 and 2.")
+    if version not in (1, 2, 3) or isinstance(version, bool):
+        fail(f"{path}: formatVersion is {version!r}, but this repo reads versions 1, 2, and 3.")
         version = 1
     if version == 1 and "mode" in data:
         fail(f"{path}: mode is a format v2 field: set formatVersion to 2, or leave mode out.")
@@ -1047,8 +1352,11 @@ def check_chart(path, offset=0.0):
     if audio == "first-light":
         if bpm is not None and bpm != 120:
             fail(f"{path}: a First Light chart must be 120 BPM, but this one is {bpm}.")
-        if duration is not None and duration > 52:
-            fail(f"{path}: a First Light chart cannot run longer than the 52 s song, but this one is {duration} s.")
+        has_tempo = any(
+            isinstance(d, dict) and d.get("tempo")
+            for d in (data.get("difficulties") or []))
+        if duration is not None and duration > 52 and not has_tempo:
+            fail(f"{path}: a First Light chart cannot run longer than the 52 s song, but this one is {duration} s. A chart with tempo points synthesizes its own length.")
     elif isinstance(audio, str) and audio.startswith("sha256:"):
         if not SHA256_RE.match(audio[len("sha256:"):]):
             fail(f"{path}: audio {audio!r} is not a valid fingerprint: it must be \"sha256:\" plus 64 lowercase hex characters.")
@@ -1091,6 +1399,12 @@ def check_chart(path, offset=0.0):
         elif not isinstance(lanes, int) or isinstance(lanes, bool) or lanes < MIN_LANES or lanes > MAX_LANES:
             fail(f"{path}: difficulty {did!r} has lanes {lanes!r}, but standard charts run {MIN_LANES} to {MAX_LANES} lanes.")
             lanes = DEFAULT_LANES
+        tempo_points, chart_sections = check_v3_fields(
+            data, d, path, version, bpm, duration, offset)
+        rest_spans = [
+            (sec.get("startBeat"), sec.get("endBeat"))
+            for sec in chart_sections
+            if isinstance(sec, dict) and sec.get("phase") == "rest"]
         notes = d.get("notes")
         if not isinstance(notes, list) or not notes:
             fail(f"{path}: difficulty {did!r} has no notes.")
@@ -1127,7 +1441,7 @@ def check_chart(path, offset=0.0):
                     fail(f"{path}: difficulty {did!r} has two notes at beat {beat}. A {mode} chart has one drum track, so notes cannot share a beat.")
                 seen.add(beat)
                 if bpm is not None and duration is not None:
-                    when = LEAD_IN_SECONDS + offset + beat * 60.0 / bpm
+                    when = LEAD_IN_SECONDS + offset + tempo_beat_seconds(bpm, tempo_points, beat)
                     if when >= duration:
                         fail(f"{path}: difficulty {did!r} note {i} at beat {beat} lands at {when:.2f} s, past the end of the {duration} s song.")
                 continue
@@ -1151,17 +1465,20 @@ def check_chart(path, offset=0.0):
                     fail(f"{path}: difficulty {did!r} note {i} is a hold without a usable durationBeats; a hold needs a duration above 0 beats.")
                     duration_beats = None
                 elif bpm is not None and duration is not None:
-                    end_when = LEAD_IN_SECONDS + offset + (beat + duration_beats) * 60.0 / bpm
+                    end_when = LEAD_IN_SECONDS + offset + tempo_beat_seconds(bpm, tempo_points, beat + duration_beats)
                     if end_when >= duration:
                         fail(f"{path}: difficulty {did!r} note {i} hold ends at beat {beat + duration_beats} ({end_when:.2f} s), past the end of the {duration} s song.")
             else:
                 fail(f"{path}: difficulty {did!r} note {i} has type {ntype!r}, but notes are \"tap\" or \"hold\".")
+            if any(is_number(a) and is_number(b) and a <= beat < b
+                   for a, b in rest_spans):
+                fail(f"{path}: difficulty {did!r} note {i} sits in a rest section; rest sections carry captions, not notes.")
             if (beat, lane) in seen:
                 fail(f"{path}: difficulty {did!r} has two notes at beat {beat} lane {lane}.")
             seen.add((beat, lane))
             placed.append((lane, beat, duration_beats if ntype == "hold" and is_number(duration_beats) else None))
             if bpm is not None and duration is not None:
-                when = LEAD_IN_SECONDS + offset + beat * 60.0 / bpm
+                when = LEAD_IN_SECONDS + offset + tempo_beat_seconds(bpm, tempo_points, beat)
                 if when >= duration:
                     fail(f"{path}: difficulty {did!r} note {i} at beat {beat} lands at {when:.2f} s, past the end of the {duration} s song.")
         placed.sort(key=lambda item: (item[0], item[1]))
