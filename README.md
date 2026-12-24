@@ -2,14 +2,14 @@
 
 The shared community place for [Euterpe](https://euterpe-kappa.vercel.app/),
 a web rhythm game. This repo holds chart files, theme files,
-created song definitions, and one `index.json` listing. The
+created song definitions, engine definitions, and one `index.json` listing. The
 game fetches the listing, plays charts straight from here,
 and installs themes and created songs into the inventory.
 No server, no accounts, no cost.
 
 ## The rules
 
-- **Charts, themes, and created song definitions. No audio is hosted here.**
+- **Charts, themes, created song definitions, and engines. No audio is hosted here.**
   A chart for an uploaded song names that song by its SHA-256
   fingerprint (`"sha256:<64 lowercase hex>"` in the chart's
   `audio` field), and the player must have that audio file in
@@ -311,3 +311,16 @@ mirrors for metadata, the theme summary, theme entries, song
 entries, and the chart song summary. If the two
 ever disagree, the game's validators are the authority, and the
 chart that fails in the game is the one that needs fixing.
+
+
+## Engines
+
+An engine definition lives at `engines/<id>/engine.json` and
+lists in the `engines` list of `index.json` with type
+`engine`. The file is the canonical definition text exactly,
+sorted-key compact JSON with no trailing newline, so its
+SHA-256 is the definition identity rooms exchange. Rules are
+data only: judgement windows, scoring, lives, elimination,
+cut line, win condition, capacity, ghost tap, and combo
+behavior, all bounded. The validator checks the definition,
+the canonical text, the hash, and the listing mirrors.
