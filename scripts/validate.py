@@ -302,6 +302,13 @@ SONG_ENTRY_FIELDS = {
     "submitted",
 }
 SONG_SUMMARY_FIELDS = {"id", "title", "author", "definitionSha256", "path"}
+ENGINE_ENTRY_FIELDS = {
+    "type", "id", "title", "author", "description", "baseMode",
+    "lanes", "perfectMs", "goodMs", "startLives", "elimination",
+    "cutFractionPct", "winCondition", "maxPlayers",
+    "formatVersion", "path", "engineSha256", "submitted",
+}
+ENGINE_MAX_BYTES = 16384
 MAX_TRACKS = 12
 MAX_NOTES_PER_TRACK = 512
 MAX_NOTES_TOTAL = 4096
@@ -1943,6 +1950,148 @@ def check_theme_entry(entry, theme, eid):
     ):
         fail(f"{where}: submitted is {short_repr(submitted)}, but it is a date like \"2026-12-21\".")
 
+def engine_definition(data):
+    """Validate an engine definition (tier 1 rules as data).
+    Returns (problems, normalized). Bounds mirror
+    game/src/engine_def.rs; unknown fields are tolerated so
+    later primitives arrive without breaking readers."""
+    problems = []
+    if not isinstance(data, dict):
+        return ["the engine is not a JSON object."], None
+    def text(field, maxlen, required=False):
+        v = data.get(field)
+        if v is None:
+            if required: problems.append(f"Engine field {field} is required.")
+            return ""
+        if not isinstance(v, str):
+            problems.append(f"Engine field {field} is text."); return ""
+        v = v.strip()
+        if required and not v: problems.append(f"Engine field {field} is empty.")
+        if len(v) > maxlen:
+            problems.append(f"Engine field {field} is at most {maxlen} characters.")
+        return v
+    def whole(group, field, lo, hi, default):
+        v = group.get(field, default)
+        if not is_int(v) or v < lo or v > hi:
+            problems.append(f"Engine field {field} is a whole number from {lo} to {hi}.")
+            return default
+        return v
+    def group(field):
+        v = data.get(field, {})
+        if not isinstance(v, dict):
+            problems.append(f"Engine field {field} is an object."); return {}
+        return v
+    if data.get("formatVersion") != 1:
+        problems.append("Engine formatVersion is 1.")
+    eid = text("id", 64, True)
+    if not re.match(r"^[a-z0-9]+(-[a-z0-9]+)*$", eid or ""):
+        problems.append("Engine id is lowercase letters, digits, and hyphens.")
+    base_mode = text("baseMode", 16) or "standard"
+    if base_mode not in ("standard", "taiko", "taiko-vert"):
+        problems.append("Engine baseMode is standard, taiko, or taiko-vert.")
+    j, sc, lv, el, combo = (group("judgement"), group("scoring"),
+        group("lives"), group("elimination"), group("combo"))
+    perfect_ms = whole(j, "perfectMs", 10, 200, 50)
+    good_ms = whole(j, "goodMs", 20, 400, 120)
+    if perfect_ms >= good_ms:
+        problems.append("Engine judgement perfectMs is below goodMs.")
+    perfect = whole(sc, "perfect", 1, 10000, 300)
+    good = whole(sc, "good", 0, 10000, 100)
+    if good > perfect:
+        problems.append("Engine scoring good is at most perfect.")
+    start = whole(lv, "start", 0, 999, 0)
+    enabled = el.get("enabled", start > 0)
+    if not isinstance(enabled, bool):
+        problems.append("Engine field enabled is true or false."); enabled = False
+    if enabled and start == 0:
+        problems.append("Engine elimination needs lives start above zero.")
+    win = text("winCondition", 16) or ("last-standing" if enabled else "score")
+    if win not in ("score", "last-standing", "accuracy"):
+        problems.append("Engine winCondition is score, last-standing, or accuracy.")
+    if win == "last-standing" and not enabled:
+        problems.append("Engine last-standing needs elimination enabled.")
+    ghost = text("ghostTap", 16) or "ignore"
+    if ghost not in ("ignore", "break-combo", "miss"):
+        problems.append("Engine ghostTap is ignore, break-combo, or miss.")
+    break_on_miss = combo.get("breakOnMiss", True)
+    if not isinstance(break_on_miss, bool):
+        problems.append("Engine field breakOnMiss is true or false.")
+        break_on_miss = True
+    normalized = {
+        "formatVersion": 1, "id": eid, "title": text("title", 80, True),
+        "author": text("author", 64), "description": text("description", 400),
+        "baseMode": base_mode, "lanes": whole(data, "lanes", 3, 8, 4),
+        "judgement": {"perfectMs": perfect_ms, "goodMs": good_ms},
+        "scoring": {"perfect": perfect, "good": good},
+        "lives": {"start": start,
+            "missCost": whole(lv, "missCost", 1, 99, 1),
+            "perfectRestore": whole(lv, "perfectRestore", 0, 99, 0),
+            "goodRestore": whole(lv, "goodRestore", 0, 99, 0),
+            "danger": whole(lv, "danger", 0, 999, 5)},
+        "elimination": {"enabled": enabled,
+            "cutFractionPct": whole(el, "cutFractionPct", 0, 95, 0),
+            "cutMinStanding": whole(el, "cutMinStanding", 2, 16, 3)},
+        "winCondition": win,
+        "maxPlayers": whole(data, "maxPlayers", 2, 16, 8),
+        "ghostTap": ghost, "combo": {"breakOnMiss": break_on_miss},
+    }
+    return problems, (normalized if not problems else None)
+
+
+def check_engine(path):
+    """Validate one engine file. The file text must be the
+    canonical definition text exactly, so the file hash is
+    the definition identity rooms exchange."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        fail(f"{path}: could not be read as UTF-8 text: {e}")
+        return None
+    if len(text.encode("utf-8")) > ENGINE_MAX_BYTES:
+        fail(f"{path}: Engine definition is at most {ENGINE_MAX_BYTES} bytes.")
+        return None
+    data = load_json(path)
+    if data is None:
+        return None
+    problems, normalized = engine_definition(data)
+    for problem in problems:
+        fail(f"{path}: {problem}")
+    if normalized is None:
+        return None
+    if text != json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False):
+        fail(f"{path}: the engine file is not the canonical definition text. "
+             "The share flow writes the canonical text exactly, with no "
+             "trailing newline, so the file hash names the definition itself.")
+        return None
+    return normalized
+
+
+def check_engine_entry(entry, defn, eid):
+    where = f"index.json: engine entry {eid!r}"
+    for field in entry:
+        if field not in ENGINE_ENTRY_FIELDS:
+            fail(f"{where}: {field} is not a known engine entry field.")
+    if entry.get("type") != "engine":
+        fail(f"{where}: type is {short_repr(entry.get('type'))}, but an engine entry carries type \"engine\".")
+    if defn is None:
+        return
+    want = {
+        "id": defn["id"], "title": defn["title"], "author": defn["author"],
+        "baseMode": defn["baseMode"], "lanes": defn["lanes"],
+        "perfectMs": defn["judgement"]["perfectMs"],
+        "goodMs": defn["judgement"]["goodMs"],
+        "startLives": defn["lives"]["start"],
+        "elimination": defn["elimination"]["enabled"],
+        "cutFractionPct": defn["elimination"]["cutFractionPct"],
+        "winCondition": defn["winCondition"],
+        "maxPlayers": defn["maxPlayers"], "formatVersion": 1,
+    }
+    for field, value in want.items():
+        if entry.get(field) != value:
+            fail(f"{where} says {field} is {short_repr(entry.get(field))}, "
+                 f"but the engine definition says {short_repr(value)}; "
+                 "the listing mirrors the definition.")
+
 def main():
     # Problem messages quote submitted values; a value with
     # characters the terminal encoding cannot carry must not
@@ -1956,11 +2105,13 @@ def main():
     chart_files = sorted((ROOT / "charts").glob("*/chart.json")) if (ROOT / "charts").is_dir() else []
     theme_files = sorted((ROOT / "themes").glob("*/theme.json")) if (ROOT / "themes").is_dir() else []
     song_files = sorted((ROOT / "songs").glob("*/song.json")) if (ROOT / "songs").is_dir() else []
-    if not chart_files and not theme_files and not song_files:
-        fail("no chart files found under charts/, no theme files under themes/, and no song files under songs/.")
+    engine_files = sorted((ROOT / "engines").glob("*/engine.json")) if (ROOT / "engines").is_dir() else []
+    if not chart_files and not theme_files and not song_files and not engine_files:
+        fail("no chart files found under charts/, no theme files under themes/, no song files under songs/, and no engine files under engines/.")
     listed_paths = set()
     listed_theme_paths = set()
     listed_song_paths = set()
+    listed_engine_paths = set()
     # Listed created songs by definition hash, for the chart
     # cross-check: a created song chart lists beside its
     # definition, so a player installs both and plays.
@@ -2128,6 +2279,36 @@ def main():
                 if entry.get("themeSha256") != want_hash:
                     fail(f"index.json: theme entry {eid!r} says themeSha256 is {entry.get('themeSha256')!r}, but {path} hashes to {want_hash}.")
                 check_theme_entry(entry, theme, eid)
+            engines = index.get("engines", [])
+            if not isinstance(engines, list):
+                fail("index.json: the listing engines list is not a list.")
+                engines = []
+            seen_engine_ids = set()
+            for entry in engines:
+                if not isinstance(entry, dict):
+                    fail("index.json: an engine entry is not an object.")
+                    continue
+                eid = entry.get("id")
+                if not isinstance(eid, str) or not eid:
+                    fail("index.json: an engine entry has no id.")
+                    continue
+                if eid in seen_engine_ids:
+                    fail(f"index.json: two engine entries have the id {eid!r}.")
+                seen_engine_ids.add(eid)
+                path = entry.get("path")
+                if path != f"engines/{eid}/engine.json":
+                    fail(f"index.json: engine entry {eid!r} has path {short_repr(path)}, but it must be engines/{eid}/engine.json.")
+                    continue
+                listed_engine_paths.add(path)
+                engine_path = ROOT / path
+                if not engine_path.is_file():
+                    fail(f"index.json: engine entry {eid!r} points at {path}, but that file does not exist.")
+                    continue
+                defn = check_engine(engine_path)
+                want_hash = sha256_file(engine_path)
+                if entry.get("engineSha256") != want_hash:
+                    fail(f"index.json: engine entry {eid!r} says engineSha256 is {entry.get('engineSha256')!r}, but {path} hashes to {want_hash}.")
+                check_engine_entry(entry, defn, eid)
     # Every chart file is validated once: listed ones above (with
     # their entry's offset), orphans here with offset 0, and all of
     # them when the listing itself is unusable.
@@ -2143,6 +2324,12 @@ def main():
             if index is not None and isinstance(index, dict) and isinstance(index.get("charts"), list):
                 fail(f"{rel}: the theme file has no entry in index.json.")
             check_theme(path)
+    for path in engine_files:
+        rel = str(path.relative_to(ROOT))
+        if rel not in listed_engine_paths:
+            if index is not None and isinstance(index, dict) and isinstance(index.get("charts"), list):
+                fail(f"{rel}: the engine file has no entry in index.json.")
+            check_engine(path)
     for path in song_files:
         rel = str(path.relative_to(ROOT))
         if rel not in listed_song_paths:
@@ -2154,7 +2341,7 @@ def main():
         for e in errors:
             print(f"  - {e}")
         return 1
-    print(f"OK: {len(chart_files)} chart(s), {len(theme_files)} theme(s), {len(song_files)} song(s), and the listing validate.")
+    print(f"OK: {len(chart_files)} chart(s), {len(theme_files)} theme(s), {len(song_files)} song(s), {len(engine_files)} engine(s), and the listing validate.")
     return 0
 
 
