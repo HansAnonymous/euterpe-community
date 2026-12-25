@@ -227,7 +227,7 @@ RULE_OVERRIDE_FIELDS = {
     "palette", "backgroundEffect", "effectsLevel",
     "typography", "shape", "density", "motion",
 }
-RULE_MODES = ("standard", "taiko", "taiko-vert", "pulse")
+RULE_MODES = ("standard", "taiko", "taiko-vert", "panels", "runner", "pulse")
 
 # The listing theme summary: name, author, kind, the reference
 # id for a reference, and a preview palette. The preview subset
@@ -306,7 +306,8 @@ ENGINE_ENTRY_FIELDS = {
     "type", "id", "title", "author", "description", "baseMode",
     "lanes", "perfectMs", "goodMs", "startLives", "elimination",
     "cutFractionPct", "winCondition", "maxPlayers", "playfields",
-    "panelSet", "formatVersion", "path", "engineSha256", "submitted",
+    "panelSet", "laneChangeBeats", "jumpBeats", "slideBeats",
+    "formatVersion", "path", "engineSha256", "submitted",
 }
 ENGINE_MAX_BYTES = 16384
 MAX_TRACKS = 12
@@ -878,6 +879,19 @@ def check_entry_mirrors(entry, chart, eid):
         for d in difficulties
     ]
     panels_chart = any(diff_panels(d) for d in difficulties)
+    def diff_runner(d):
+        return isinstance(d, dict) and (
+            d.get("playfield") == "runner" or chart_mode == "runner")
+    runner_chart = any(diff_runner(d) for d in difficulties)
+    def count_kind(kind):
+        return sum(
+            1 for d in difficulties if isinstance(d, dict)
+            for n in (d.get("notes") or [])
+            if isinstance(n, dict) and n.get("kind") == kind)
+    chart_collect = count_kind("collect")
+    chart_obstacles = count_kind("obstacle")
+    chart_action_gates = count_kind("action-gate")
+    chart_lane_gates = count_kind("lane-gate")
     chart_panel_set = next(
         (d.get("panelSet") for d in difficulties if diff_panels(d)), None) or "four"
     chart_direction = next(
@@ -930,8 +944,19 @@ def check_entry_mirrors(entry, chart, eid):
                     ("jumpCount", chart_jumps)):
                 if entry.get(field) != value:
                     fail(f"{where} says {field} is {short_repr(entry.get(field))}, but the chart file says {short_repr(value)}; the listing {field} mirrors the chart.")
-        elif any(f in entry for f in ("playfield", "panelSet", "direction", "avoidCount", "jumpCount")):
-            fail(f"{where} carries Panels mirrors, but the chart is not a Panels chart.")
+        elif runner_chart:
+            for field, value in (("playfield", "runner"),
+                    ("collectCount", chart_collect),
+                    ("obstacleCount", chart_obstacles),
+                    ("actionGateCount", chart_action_gates),
+                    ("laneGateCount", chart_lane_gates)):
+                if entry.get(field) != value:
+                    fail(f"{where} says {field} is {short_repr(entry.get(field))}, but the chart file says {short_repr(value)}; the listing {field} mirrors the chart.")
+            if any(f in entry for f in ("panelSet", "direction", "avoidCount", "jumpCount")):
+                fail(f"{where} carries Panels mirrors, but the chart is a Runner chart.")
+        elif any(f in entry for f in ("playfield", "panelSet", "direction", "avoidCount", "jumpCount",
+                "collectCount", "obstacleCount", "actionGateCount", "laneGateCount")):
+            fail(f"{where} carries Layout mirrors, but the chart is not a Panels or Runner chart.")
         if "calculated" in entry:
             bpm = chart.get("bpm")
             duration = chart.get("durationSeconds")
@@ -1025,6 +1050,17 @@ def check_generated(data, path, version, mode, taiko, bpm, duration, offset):
         lanes = generated.get("lanes")
         if lanes not in (4, 5, 9):
             fail(f"{where}.lanes is {short_repr(lanes)}; a Panels seed record lanes is the panel count, 4, 5, or 9.")
+    elif mode == "runner":
+        lanes = generated.get("lanes")
+        if lanes not in (3, 4, 5):
+            fail(f"{where}.lanes is {short_repr(lanes)}; generated.lanes must be 3 to 5 for a runner chart.")
+        elif any(
+            isinstance(d, dict) and d.get("lanes", DEFAULT_LANES) != lanes
+            for d in difficulties
+        ):
+            fail(f"{where}.lanes is {lanes}, but a difficulty uses a different lane count. The seed record has to describe this chart.")
+        if hold_chance != 0:
+            fail(f"{where}.holdChance must be 0 for runner: runner notes are collect, obstacle, and gates.")
     else:
         lanes = generated.get("lanes")
         if not isinstance(lanes, int) or isinstance(lanes, bool) or not MIN_LANES <= lanes <= MAX_LANES:
@@ -1146,54 +1182,74 @@ def tempo_beat_seconds(base_bpm, points, beat):
 
 
 def calculated_difficulty(difficulty, bpm, duration):
-    """Mirror of game/src/analysis.rs calculator v1."""
+    """Mirror of game/src/analysis.rs calculator v1.
+    Jump notes expand to both panels and avoid notes sit
+    outside the step list, exactly as the game reads it."""
     import math
-    notes = [n for n in (difficulty.get("notes") or []) if isinstance(n, dict)]
-    if not notes:
+    raw_notes = [n for n in (difficulty.get("notes") or [])
+                 if isinstance(n, dict)]
+    if not raw_notes:
         return 1.0
-    points = difficulty.get("tempo") or []
-    times = sorted(
-        tempo_beat_seconds(bpm, points, n.get("beat", 0)) for n in notes)
-    peak = 0
-    j = 0
-    for i, t in enumerate(times):
-        while times[j] < t - 4.0:
-            j += 1
-        peak = max(peak, i - j + 1)
-    peak_density = peak / 4.0
-    average_density = len(notes) / max(1.0, duration - 4.0)
-    beats = {}
-    for n in notes:
-        beats.setdefault(n.get("beat", 0), []).append(n)
-    chord_notes = sum(len(v) for v in beats.values() if len(v) >= 2)
-    chord_ratio = chord_notes / len(notes)
-    by_lane = {}
-    for n in notes:
-        if n.get("kind") == "jump":
-            for panel in n.get("panels") or []:
-                by_lane.setdefault(panel, []).append(n.get("beat", 0))
+    panel_order = ("left", "down", "up", "right", "center",
+                   "up-left", "up-right", "down-left", "down-right")
+    notes = []
+    avoid_count = 0
+    jump_count = 0
+    for n in raw_notes:
+        kind = n.get("kind")
+        if kind == "avoid":
+            avoid_count += 1
             continue
-        lane = n.get("lane", n.get("panel",
-            0 if n.get("kind") == "don" else 1))
-        by_lane.setdefault(lane, []).append(n.get("beat", 0))
+        if kind == "jump":
+            jump_count += 1
+            for panel in n.get("panels") or []:
+                lane = (panel_order.index(panel)
+                        if panel in panel_order else 0)
+                notes.append((n.get("beat", 0), lane, 0))
+            continue
+        if "lane" in n:
+            lane = n["lane"]
+        elif n.get("panel") in panel_order:
+            lane = panel_order.index(n["panel"])
+        elif kind == "ka":
+            lane = 1
+        else:
+            lane = 0
+        notes.append((n.get("beat", 0), lane,
+                      n.get("durationBeats", 0) or 0))
+    notes.sort(key=lambda item: (item[0], item[1]))
+    points = difficulty.get("tempo") or []
+    times = [tempo_beat_seconds(bpm, points, beat)
+             for beat, _lane, _dur in notes]
+    peak = 0
+    left = 0
+    for right, t in enumerate(times):
+        while t - times[left] > 4.0:
+            left += 1
+        peak = max(peak, right - left + 1)
+    peak_density = peak / 4.0
+    average_density = len(notes) / max(1.0, (duration or 1) - 4.0)
+    chord_beats = 0
+    i = 0
+    while i < len(notes):
+        j = i + 1
+        while j < len(notes) and notes[j][0] == notes[i][0]:
+            j += 1
+        if j - i >= 2:
+            chord_beats += 1
+        i = j
     jacks = 0
-    for lane_beats in by_lane.values():
-        lane_beats.sort()
+    for lane in range(9):
+        lane_beats = [beat for beat, here, _d in notes if here == lane]
         for a, b in zip(lane_beats, lane_beats[1:]):
-            if 0 < b - a <= 0.5:
+            if b - a <= 0.5 + 1e-9:
                 jacks += 1
-    jack_ratio = jacks / len(notes)
-    hold_beats = sum(
-        n.get("durationBeats", 0) for n in notes
-        if n.get("type") == "hold" or n.get("kind") == "panel-hold")
-    avoid_ratio = sum(1 for n in notes if n.get("kind") == "avoid") / len(notes)
-    jump_ratio = sum(1 for n in notes if n.get("kind") == "jump") / len(notes)
-    hold_ratio = min(1.0, hold_beats / 32.0)
-    distinct = sorted(beats)
+    hold_coverage = sum(dur for _b, _l, dur in notes)
+    distinct = sorted({beat for beat, _l, _d in notes})
     streams = 0
     run = 1
     for a, b in zip(distinct, distinct[1:]):
-        if b - a <= 0.5:
+        if b - a <= 0.5 + 1e-9:
             run += 1
         else:
             if run >= 8:
@@ -1201,18 +1257,55 @@ def calculated_difficulty(difficulty, bpm, duration):
             run = 1
     if run >= 8:
         streams += 1
-    rates = [p.get("rate", 1) for p in (difficulty.get("scroll") or [])]
-    sv_span = max(0.0, math.log2(max(rates) / min(rates))) if rates else 0.0
+    rates = [1.0] + [p.get("rate", 1)
+                     for p in (difficulty.get("scroll") or [])]
+    sv_span = max(0.0, math.log2(max(rates) / min(rates)))
     bpms = [p.get("bpm", bpm) for p in points]
-    tempo_span = max(0.0, math.log2(max(bpms) / min(bpms))) if bpms else 0.0
+    tempo_span = (max(0.0, math.log2(max(bpms) / min(bpms)))
+                  if bpms else 0.0)
+    total = max(1, len(notes))
+    runner_notes = [n for n in raw_notes if n.get("kind") in
+                    ("collect", "obstacle", "action-gate", "lane-gate")]
+    runner_term = 0.0
+    if runner_notes:
+        lane_changes = 0
+        action_count = 0
+        chains = 0
+        chain = 0
+        lane = None
+        for n in sorted(runner_notes, key=lambda x: x.get("beat", 0)):
+            kind = n.get("kind")
+            if kind in ("collect", "lane-gate"):
+                if lane is not None and n.get("lane") is not None and lane != n["lane"]:
+                    lane_changes += 1
+                lane = n.get("lane")
+                if n.get("needs"):
+                    action_count += 1
+            elif kind == "obstacle":
+                chain += 1
+                if chain == 3:
+                    chains += 1
+                if n.get("clearBy") in ("jump", "slide", "any-action"):
+                    action_count += 1
+            elif kind == "action-gate":
+                action_count += 1
+            if kind != "obstacle":
+                chain = 0
+        runner_term = (1.4 * lane_changes / total
+                       + 0.9 * action_count / total
+                       + 0.4 * min(5, chains))
     value = (
         1.0 + 0.5 * peak_density + 0.35 * average_density
-        + 1.5 * chord_ratio + 1.2 * jack_ratio + 0.8 * hold_ratio
+        + 1.5 * chord_beats / total + 1.2 * jacks / total
+        + 0.8 * min(1.0, hold_coverage / 32.0)
         + 0.3 * min(5, streams) + 0.8 * min(2.0, sv_span)
-        + 0.7 * min(2.0, tempo_span) + 1.0 * avoid_ratio + 0.8 * jump_ratio)
+        + 0.7 * min(2.0, tempo_span)
+        + 1.0 * avoid_count / total + 0.8 * jump_count / total
+        + runner_term)
     value = min(20.0, max(1.0, value))
-    return round(value * 10) / 10
-
+    # Half up, like the game and the JS mirror. Python
+    # round() is bankers rounding and lands 0.1 low.
+    return math.floor(value * 10 + 0.5) / 10
 
 def check_v3_fields(data, difficulty, path, version, bpm, duration, offset):
     """Validate sections, captions, tempo, scroll of one
@@ -1359,6 +1452,74 @@ def check_v3_fields(data, difficulty, path, version, bpm, duration, offset):
     return tempo, sections
 
 
+
+def check_runner_reachability(data, difficulty, notes, lanes, path):
+    """Mirror of the game validator: same-beat notes must
+    agree in one avatar state, and the required lane must
+    be reachable between judged beats. Impossible beats
+    are named."""
+    did = difficulty.get("id")
+    lane_change = 0.35
+    engine = data.get("engine")
+    if isinstance(engine, dict) and is_number(engine.get("laneChangeBeats")):
+        lane_change = engine["laneChangeBeats"]
+    bpm = data.get("bpm") if is_number(data.get("bpm")) else 120
+    watch_spans = [
+        (sec.get("startBeat"), sec.get("endBeat"))
+        for sec in (difficulty.get("sections") or [])
+        if isinstance(sec, dict) and sec.get("phase") == "watch"]
+    judged = [n for n in notes if isinstance(n, dict)
+              and is_number(n.get("beat"))
+              and not any(is_number(a) and is_number(b) and a <= n["beat"] < b
+                          for a, b in watch_spans)]
+    groups = []
+    for note in sorted(judged, key=lambda n: n["beat"]):
+        if groups and groups[-1][0] == note["beat"]:
+            groups[-1][1].append(note)
+        else:
+            groups.append((note["beat"], [note]))
+    def clears(note, lane, vertical):
+        kind = note.get("kind")
+        if kind == "collect":
+            needs = note.get("needs")
+            return note.get("lane") == lane and (
+                needs is None
+                or (needs == "ground" and vertical == 0)
+                or (needs == "air" and vertical == 1)
+                or (needs == "slide" and vertical == 2))
+        if kind == "obstacle":
+            if note.get("lane") != lane:
+                return True
+            clear = note.get("clearBy")
+            return ((clear == "jump" and vertical == 1)
+                    or (clear == "slide" and vertical == 2)
+                    or (clear == "any-action" and vertical != 0))
+        if kind == "action-gate":
+            return ((note.get("action") == "jump" and vertical == 1)
+                    or (note.get("action") == "slide" and vertical == 2))
+        if kind == "lane-gate":
+            return note.get("lane") == lane
+        return False
+    possible = [lanes // 2]
+    previous = 0.0
+    for index, (beat, group) in enumerate(groups):
+        here = [lane for lane in range(lanes)
+                if any(all(clears(n, lane, v) for n in group)
+                       for v in (0, 1, 2))]
+        if not here:
+            fail(f"{path}: difficulty {did!r} runner beat {beat:g} cannot be satisfied in one avatar state; notes at one beat must agree on lane and action.")
+            return
+        span = (beat + 2.0 if index == 0 else beat - previous) + 0.12 * bpm / 60.0
+        reachable = [lane for lane in here if any(
+            lane == start or (abs(lane - start) - 0.5) * lane_change <= span + 1e-9
+            for start in possible)]
+        if not reachable:
+            fail(f"{path}: difficulty {did!r} runner beat {beat:g} is not reachable from the previous judged beat {previous:g}; the lane change needs more time. Move the note later or closer.")
+            return
+        possible = reachable
+        previous = beat
+
+
 def check_chart(path, offset=0.0):
     """Validate one chart file. Returns the parsed file or None."""
     data = load_json(path)
@@ -1377,8 +1538,8 @@ def check_chart(path, offset=0.0):
     if version == 1 and "mode" in data:
         fail(f"{path}: mode is a format v2 field: set formatVersion to 2, or leave mode out.")
     mode = data.get("mode", "standard")
-    if mode not in ("standard", "taiko", "taiko-vert", "panels"):
-        fail(f"{path}: mode is {mode!r}, but this game plays \"standard\", \"taiko\", \"taiko-vert\", and \"panels\" charts. Pulse mode is not available yet.")
+    if mode not in ("standard", "taiko", "taiko-vert", "panels", "runner"):
+        fail(f"{path}: mode is {mode!r}, but this game plays \"standard\", \"taiko\", \"taiko-vert\", \"panels\", and \"runner\" charts. Pulse mode is not available yet.")
         mode = "standard"
     taiko = mode in ("taiko", "taiko-vert")
     bpm = data.get("bpm")
@@ -1442,12 +1603,17 @@ def check_chart(path, offset=0.0):
             lanes = DEFAULT_LANES
         playfield = d.get("playfield")
         panels = playfield == "panels" or mode == "panels"
+        runner = playfield == "runner" or mode == "runner"
         if playfield is not None and playfield not in (
                 "lanes", "panels", "runner", "approach", "step-grid",
                 "grid-step", "taiko", "taiko-vert"):
             fail(f"{path}: difficulty {did!r} playfield is {playfield!r}; Layout is lanes, panels, runner, approach, step-grid, grid-step, taiko, or taiko-vert.")
         if panels and version < 3:
             fail(f"{path}: difficulty {did!r} is a Panels difficulty, a format v3 field: set formatVersion to 3.")
+        if runner and version < 3:
+            fail(f"{path}: difficulty {did!r} runner is a format v3 Layout: set formatVersion to 3.")
+        if runner and lanes not in (3, 4, 5):
+            fail(f"{path}: difficulty {did!r} has lanes {lanes}; runner charts run 3 to 5 lanes.")
         panel_set = d.get("panelSet", "four")
         if panels and panel_set not in ("four", "five", "nine"):
             fail(f"{path}: difficulty {did!r} panelSet is {panel_set!r}; panelSet is four, five, or nine.")
@@ -1472,7 +1638,7 @@ def check_chart(path, offset=0.0):
         if not isinstance(notes, list) or not notes:
             fail(f"{path}: difficulty {did!r} has no notes.")
             continue
-        cap = 2000 if panels else MAX_NOTES_PER_DIFFICULTY if version == 1 or taiko else 500 * lanes
+        cap = 2000 if panels or runner else MAX_NOTES_PER_DIFFICULTY if version == 1 or taiko else 500 * lanes
         if len(notes) > cap:
             fail(f"{path}: difficulty {did!r} has {len(notes)} notes, over the sanity cap of {cap}.")
         seen = set()
@@ -1534,6 +1700,45 @@ def check_chart(path, offset=0.0):
                     if when >= duration:
                         fail(f"{path}: difficulty {did!r} note {i} at beat {beat} lands at {when:.2f} s, past the end of the {duration} s song.")
                 continue
+            if runner:
+                kind = note.get("kind")
+                if kind not in ("collect", "obstacle", "action-gate", "lane-gate"):
+                    fail(f"{path}: difficulty {did!r} note {i} has kind {kind!r}; runner notes are collect, obstacle, action-gate, or lane-gate.")
+                    continue
+                if "panel" in note or "panels" in note:
+                    fail(f"{path}: difficulty {did!r} note {i} carries panel or panels, but those are panels fields. A runner note carries lane and kind instead.")
+                if "durationBeats" in note or note.get("type", "tap") != "tap":
+                    fail(f"{path}: difficulty {did!r} note {i} carries type or durationBeats; a runner note carries kind collect, obstacle, action-gate, or lane-gate.")
+                if kind == "action-gate":
+                    if any(f in note for f in ("lane", "clearBy", "needs")):
+                        fail(f"{path}: difficulty {did!r} note {i} carries lane, clearBy, or needs; an action-gate spans all lanes and carries action only.")
+                    if note.get("action") not in ("jump", "slide"):
+                        fail(f"{path}: difficulty {did!r} note {i} action is {note.get('action')!r}; an action-gate action is jump or slide.")
+                else:
+                    if not isinstance(lane, int) or isinstance(lane, bool) or lane < 0 or lane >= lanes:
+                        fail(f"{path}: difficulty {did!r} note {i} has lane {lane!r}, but this difficulty has {lanes} lanes, so lanes run 0 to {lanes - 1}.")
+                        continue
+                    if kind == "collect":
+                        if "clearBy" in note or "action" in note:
+                            fail(f"{path}: difficulty {did!r} note {i} carries clearBy or action; a collect note carries needs only.")
+                        if note.get("needs") not in (None, "ground", "air", "slide"):
+                            fail(f"{path}: difficulty {did!r} note {i} needs is {note.get('needs')!r}; needs is ground, air, or slide.")
+                    elif kind == "obstacle":
+                        if "needs" in note or "action" in note:
+                            fail(f"{path}: difficulty {did!r} note {i} carries needs or action; an obstacle note carries clearBy only.")
+                        if note.get("clearBy") not in (None, "jump", "slide", "avoid-lane", "any-action"):
+                            fail(f"{path}: difficulty {did!r} note {i} clearBy is {note.get('clearBy')!r}; clearBy is jump, slide, avoid-lane, or any-action.")
+                    else:
+                        if any(f in note for f in ("clearBy", "needs", "action")):
+                            fail(f"{path}: difficulty {did!r} note {i} carries clearBy, needs, or action; a lane-gate carries lane only.")
+                if any(is_number(a) and is_number(b) and a <= beat < b
+                       for a, b in rest_spans):
+                    fail(f"{path}: difficulty {did!r} note {i} sits in a rest section; rest sections carry captions, not notes.")
+                if bpm is not None and duration is not None:
+                    when = LEAD_IN_SECONDS + offset + tempo_beat_seconds(bpm, tempo_points, beat)
+                    if when >= duration:
+                        fail(f"{path}: difficulty {did!r} note {i} at beat {beat} lands at {when:.2f} s, past the end of the {duration} s song.")
+                continue
             if taiko:
                 if "lane" in note:
                     fail(f"{path}: difficulty {did!r} note {i} has a lane, but lane is a standard-mode field. A {mode} note carries kind \"don\" or \"ka\" instead.")
@@ -1556,6 +1761,8 @@ def check_chart(path, offset=0.0):
                     if when >= duration:
                         fail(f"{path}: difficulty {did!r} note {i} at beat {beat} lands at {when:.2f} s, past the end of the {duration} s song.")
                 continue
+            if any(f in note for f in ("clearBy", "needs", "action")):
+                fail(f"{path}: difficulty {did!r} note {i} carries clearBy, needs, or action, but those are runner fields. Set playfield to runner, or leave them out.")
             if "kind" in note:
                 fail(f"{path}: difficulty {did!r} note {i} has a kind, but kind is a Taiko field. A standard note carries a lane instead.")
             if "lane" not in note:
@@ -1592,6 +1799,8 @@ def check_chart(path, offset=0.0):
                 when = LEAD_IN_SECONDS + offset + tempo_beat_seconds(bpm, tempo_points, beat)
                 if when >= duration:
                     fail(f"{path}: difficulty {did!r} note {i} at beat {beat} lands at {when:.2f} s, past the end of the {duration} s song.")
+        if runner:
+            check_runner_reachability(data, d, notes, lanes, path)
         placed.sort(key=lambda item: (str(item[0]), item[1]))
         for (lane_a, beat_a, dur_a, _ka), (lane_b, beat_b, _dur_b, kind_b) in zip(placed, placed[1:]):
             if lane_a == lane_b and dur_a is not None and beat_b < beat_a + dur_a:
@@ -2417,15 +2626,16 @@ def engine_definition(data):
         problems.append("Engine formatVersion is 1 or 2.")
         format_version = 1
     v2_fields = ("playfields", "panelSet", "hud", "fail",
-                 "sectionFloorPct", "progression", "gradeBy")
+                 "sectionFloorPct", "progression", "gradeBy",
+                 "laneChangeBeats", "jumpBeats", "slideBeats")
     if format_version == 1 and any(f in data for f in v2_fields):
-        problems.append("Engine playfields, panelSet, hud, fail, sectionFloorPct, progression, and gradeBy are format v2 fields: set formatVersion to 2.")
+        problems.append("Engine playfields, panelSet, hud, fail, sectionFloorPct, progression, gradeBy, laneChangeBeats, jumpBeats, and slideBeats are format v2 fields: set formatVersion to 2.")
     eid = text("id", 64, True)
     if not re.match(r"^[a-z0-9]+(-[a-z0-9]+)*$", eid or ""):
         problems.append("Engine id is lowercase letters, digits, and hyphens.")
     base_mode = text("baseMode", 16) or "standard"
-    if base_mode not in ("standard", "taiko", "taiko-vert", "panels"):
-        problems.append("Engine baseMode is standard, taiko, taiko-vert, or panels.")
+    if base_mode not in ("standard", "taiko", "taiko-vert", "panels", "runner"):
+        problems.append("Engine baseMode is standard, taiko, taiko-vert, panels, or runner.")
     j, sc, lv, el, combo = (group("judgement"), group("scoring"),
         group("lives"), group("elimination"), group("combo"))
     perfect_ms = whole(j, "perfectMs", 10, 200, 50)
@@ -2456,7 +2666,9 @@ def engine_definition(data):
         break_on_miss = True
     playfields = data.get("playfields")
     if playfields is None:
-        playfields = ["panels"] if base_mode == "panels" else ["lanes", "taiko", "taiko-vert"]
+        playfields = (["panels"] if base_mode == "panels"
+                      else ["runner"] if base_mode == "runner"
+                      else ["lanes", "taiko", "taiko-vert"])
     allowed_fields = ("lanes", "panels", "runner", "approach",
                       "step-grid", "grid-step", "taiko", "taiko-vert")
     if (not isinstance(playfields, list) or not 1 <= len(playfields) <= 8
@@ -2511,6 +2723,19 @@ def engine_definition(data):
             "sectionFloorPct": whole(data, "sectionFloorPct", 0, 100, 0),
             "progression": progression, "gradeBy": grade_by,
         })
+        # Runner timing rides canonical text only when the
+        # definition carries it, so existing v2 officials
+        # keep their hashes.
+        for field, lo, hi in (("laneChangeBeats", 0.1, 1),
+                              ("jumpBeats", 0.25, 2),
+                              ("slideBeats", 0.25, 2)):
+            if field in data:
+                value = data[field]
+                if not is_number(value) or value < lo or value > hi:
+                    problems.append(
+                        f"Engine field {field} is a number from {lo:g} to {hi:g}.")
+                else:
+                    normalized[field] = value
     return problems, (normalized if not problems else None)
 
 
@@ -2565,6 +2790,9 @@ def check_engine_entry(entry, defn, eid):
     if defn["formatVersion"] == 2:
         want["playfields"] = defn["playfields"]
         want["panelSet"] = defn["panelSet"]
+        for field in ("laneChangeBeats", "jumpBeats", "slideBeats"):
+            if field in defn:
+                want[field] = defn[field]
     for field, value in want.items():
         if entry.get(field) != value:
             fail(f"{where} says {field} is {short_repr(entry.get(field))}, "
