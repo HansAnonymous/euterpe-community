@@ -347,3 +347,23 @@ for the hardest difficulty; the validator recomputes
 them from the chart file. Style definitions still live
 under `engines/` with listing type `engine`. That path
 is internal and stable.
+
+
+## Runner Layout
+
+The validator accepts Runner charts: format v3,
+playfield `runner`, 3 to 5 lanes, and collect, obstacle,
+action-gate, and lane-gate notes with `clearBy`,
+`needs`, and `action` where each kind carries them.
+Reachability checks run with the same possible-lane
+logic the game uses, and an impossible beat is named.
+Listing entries for Runner charts mirror playfield
+`runner` and the four kind counts. Generated Runner
+seed records carry lanes 3 to 5 and hold chance 0.
+Calculated difficulty reads runner lane changes,
+actions, and obstacle chains. Style definitions accept
+baseMode `runner` and the v2 timing fields
+`laneChangeBeats`, `jumpBeats`, and `slideBeats`, with
+listing mirrors when a definition carries them. Timing
+fields ride canonical text only when present, so older
+v2 Style hashes do not move.
